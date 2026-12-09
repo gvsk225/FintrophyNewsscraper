@@ -1,0 +1,20 @@
+[project]
+name = "fintropy-news-scraper"
+version = "0.1.0"
+description = "Standalone 24/7 15-minute Fintropy financial news scraper & MotherDuck sync"
+requires-python = ">=3.11"
+dependencies = [
+    "beautifulsoup4>=4.12.0",
+    "duckdb>=1.1.0",
+    "feedparser>=6.0.11",
+    "httpx>=0.27.0",
+    "pandas>=2.2.0",
+    "pydantic>=2.0.0",
+    "python-dotenv>=1.0.0",
+    "requests>=2.31.0",
+    "schedule>=1.2.2",
+    "structlog>=24.0.0",
+]
+
+[project.scripts]
+fintropy-news = "findata.jobs.news.scheduler:main"

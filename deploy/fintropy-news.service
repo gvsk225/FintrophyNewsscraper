@@ -1,0 +1,20 @@
+[Unit]
+Description=Fintropy 24/7 News Scraper & MotherDuck Sync
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ubuntu
+WorkingDirectory=/opt/FintrophyNewsscraper
+Environment=PYTHONPATH=/opt/FintrophyNewsscraper/src
+EnvironmentFile=-/opt/FintrophyNewsscraper/.env
+MemoryMax=700M
+Restart=always
+RestartSec=15
+ExecStart=/opt/FintrophyNewsscraper/.venv/bin/python -m findata.jobs.news.scheduler --interval-min 15
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target
