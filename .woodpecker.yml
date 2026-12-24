@@ -3,7 +3,7 @@ when:
     branch: [main, feature/rust]
 
 variables:
-  - &rust_image "rust:1.83-slim"
+  - &rust_image "rust:slim"
 
 steps:
   - name: test
