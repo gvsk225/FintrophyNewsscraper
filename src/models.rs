@@ -30,6 +30,7 @@ pub struct NewArticle {
 pub struct ExistingArticleRef {
     pub symbol: Option<String>,
     pub title: String,
+    #[allow(dead_code)]
     pub source: String,
     pub published_at: String,
 }
