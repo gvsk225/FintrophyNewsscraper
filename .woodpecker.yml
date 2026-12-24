@@ -34,7 +34,7 @@ steps:
         python3 - <<'PY'
         import datetime, hashlib, hmac, os, urllib.parse, urllib.request
 
-        endpoint = (os.environ.get("MINIO_ENDPOINT") or "http://host.docker.internal:9000").rstrip("/")
+        endpoint = (os.environ.get("MINIO_ENDPOINT") or "http://minio:9000").rstrip("/")
         access_key = os.environ["MINIO_USER"]
         secret_key = os.environ["MINIO_PASSWORD"]
         build_num = os.environ.get("CI_PIPELINE_NUMBER", "0")
