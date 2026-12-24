@@ -1,0 +1,17 @@
+[Unit]
+Description=Daily MotherDuck Backup Sync & Local SQLite Prune
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=newsscraper
+Group=newsscraper
+EnvironmentFile=/opt/news-scraper/.env
+ExecStart=/opt/news-scraper/deploy/motherduck-sync.sh
+MemoryMax=320M
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/var/lib/news-scraper

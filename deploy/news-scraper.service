@@ -1,0 +1,27 @@
+[Unit]
+Description=FinTropy News Scraper & API (Rust)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=newsscraper
+Group=newsscraper
+WorkingDirectory=/opt/news-scraper
+EnvironmentFile=/opt/news-scraper/.env
+ExecStart=/opt/news-scraper/news-scraper
+Restart=on-failure
+RestartSec=10
+
+# Hardening & sandboxing
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/var/lib/news-scraper
+
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

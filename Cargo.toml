@@ -1,0 +1,27 @@
+[package]
+name = "news-scraper"
+version = "0.1.0"
+edition = "2021"
+description = "Lightweight single-binary financial news scraper and API for Indian equities (NSE + RSS + SQLite)"
+
+[dependencies]
+tokio = { version = "1.42", features = ["rt-multi-thread", "macros", "time", "signal", "sync"] }
+axum = "0.7"
+rusqlite = { version = "0.32", features = ["bundled"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "cookies", "json", "gzip", "deflate"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+feed-rs = "2.3"
+chrono = { version = "0.4", features = ["serde"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+regex = "1.11"
+html-escape = "0.2"
+anyhow = "1.0"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"

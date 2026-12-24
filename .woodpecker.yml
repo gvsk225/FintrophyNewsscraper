@@ -1,0 +1,45 @@
+when:
+  - event: [push, pull_request, manual]
+    branch: [main, feature/rust]
+
+variables:
+  - &rust_image "rust:1.83-slim"
+
+steps:
+  - name: test
+    image: *rust_image
+    environment:
+      CARGO_TERM_COLOR: always
+    commands:
+      - rustc --version && cargo --version
+      - cargo test
+
+  - name: build-release
+    image: *rust_image
+    depends_on: [test]
+    environment:
+      CARGO_TERM_COLOR: always
+    commands:
+      - cargo build --release --target x86_64-unknown-linux-gnu
+      - ls -lh target/x86_64-unknown-linux-gnu/release/news-scraper
+      - file target/x86_64-unknown-linux-gnu/release/news-scraper || true
+
+  - name: upload-to-local-minio
+    image: minio/mc:latest
+    depends_on: [build-release]
+    when:
+      - event: [push, manual]
+        branch: [main, feature/rust]
+    environment:
+      MINIO_ENDPOINT:
+        from_secret: minio_endpoint
+      MINIO_USER:
+        from_secret: minio_user
+      MINIO_PASSWORD:
+        from_secret: minio_password
+    commands:
+      - mc alias set local "$${MINIO_ENDPOINT:-http://host.docker.internal:9000}" "$$MINIO_USER" "$$MINIO_PASSWORD"
+      - mc mb --ignore-existing local/ci-builds
+      - mc cp target/x86_64-unknown-linux-gnu/release/news-scraper "local/ci-builds/news-scraper/$${CI_PIPELINE_NUMBER}/news-scraper"
+      - mc cp target/x86_64-unknown-linux-gnu/release/news-scraper "local/ci-builds/news-scraper/latest/news-scraper"
+      - mc ls "local/ci-builds/news-scraper/$${CI_PIPELINE_NUMBER}/"
