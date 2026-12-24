@@ -6,27 +6,19 @@ variables:
   - &rust_image "rust:slim"
 
 steps:
-  - name: test
+  - name: test-and-build
     image: *rust_image
     environment:
       CARGO_TERM_COLOR: always
     commands:
       - rustc --version && cargo --version
       - cargo test
-
-  - name: build-release
-    image: *rust_image
-    depends_on: [test]
-    environment:
-      CARGO_TERM_COLOR: always
-    commands:
       - cargo build --release --target x86_64-unknown-linux-gnu
       - ls -lh target/x86_64-unknown-linux-gnu/release/news-scraper
-      - file target/x86_64-unknown-linux-gnu/release/news-scraper || true
 
   - name: upload-to-local-minio
     image: minio/mc:latest
-    depends_on: [build-release]
+    depends_on: [test-and-build]
     when:
       - event: [push, manual]
         branch: [main, feature/rust]
