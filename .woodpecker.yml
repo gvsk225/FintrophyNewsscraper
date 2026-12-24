@@ -17,7 +17,7 @@ steps:
       - ls -lh target/x86_64-unknown-linux-gnu/release/news-scraper
 
   - name: upload-to-local-minio
-    image: quay.io/minio/mc:latest
+    image: python:3.12-slim
     depends_on: [test-and-build]
     when:
       - event: [push, manual]
@@ -30,8 +30,50 @@ steps:
       MINIO_PASSWORD:
         from_secret: minio_password
     commands:
-      - mc alias set local "$${MINIO_ENDPOINT:-http://host.docker.internal:9000}" "$$MINIO_USER" "$$MINIO_PASSWORD"
-      - mc mb --ignore-existing local/ci-builds
-      - mc cp target/x86_64-unknown-linux-gnu/release/news-scraper "local/ci-builds/news-scraper/$${CI_PIPELINE_NUMBER}/news-scraper"
-      - mc cp target/x86_64-unknown-linux-gnu/release/news-scraper "local/ci-builds/news-scraper/latest/news-scraper"
-      - mc ls "local/ci-builds/news-scraper/$${CI_PIPELINE_NUMBER}/"
+      - |
+        python3 - <<'PY'
+        import datetime, hashlib, hmac, os, urllib.parse, urllib.request
+
+        endpoint = (os.environ.get("MINIO_ENDPOINT") or "http://host.docker.internal:9000").rstrip("/")
+        access_key = os.environ["MINIO_USER"]
+        secret_key = os.environ["MINIO_PASSWORD"]
+        build_num = os.environ.get("CI_PIPELINE_NUMBER", "0")
+        bucket = "ci-builds"
+        src = "target/x86_64-unknown-linux-gnu/release/news-scraper"
+
+        with open(src, "rb") as f:
+            data = f.read()
+
+        def sign(k, msg):
+            return hmac.new(k, msg.encode("utf-8"), hashlib.sha256).digest()
+
+        def put_object(key):
+            parsed = urllib.parse.urlparse(endpoint)
+            host = parsed.netloc
+            uri = f"/{bucket}/{key.lstrip('/')}"
+            url = f"{parsed.scheme}://{host}{uri}"
+            region, service = "us-east-1", "s3"
+            now = datetime.datetime.now(datetime.timezone.utc)
+            amz_date = now.strftime("%Y%m%dT%H%M%SZ")
+            date_stamp = now.strftime("%Y%m%d")
+            payload_hash = hashlib.sha256(data).hexdigest()
+            canonical_headers = f"host:{host}\nx-amz-content-sha256:{payload_hash}\nx-amz-date:{amz_date}\n"
+            signed_headers = "host;x-amz-content-sha256;x-amz-date"
+            canonical_request = f"PUT\n{uri}\n\n{canonical_headers}\n{signed_headers}\n{payload_hash}"
+            scope = f"{date_stamp}/{region}/{service}/aws4_request"
+            sts = f"AWS4-HMAC-SHA256\n{amz_date}\n{scope}\n{hashlib.sha256(canonical_request.encode()).hexdigest()}"
+            k_sign = sign(sign(sign(sign(("AWS4" + secret_key).encode("utf-8"), date_stamp), region), service), "aws4_request")
+            sig = hmac.new(k_sign, sts.encode("utf-8"), hashlib.sha256).hexdigest()
+            auth = f"AWS4-HMAC-SHA256 Credential={access_key}/{scope}, SignedHeaders={signed_headers}, Signature={sig}"
+            req = urllib.request.Request(url, data=data, method="PUT", headers={
+                "Host": host,
+                "x-amz-date": amz_date,
+                "x-amz-content-sha256": payload_hash,
+                "Authorization": auth,
+            })
+            with urllib.request.urlopen(req, timeout=60) as resp:
+                print(f"Uploaded {len(data)} bytes -> {url} (HTTP {resp.status})")
+
+        put_object(f"news-scraper/{build_num}/news-scraper")
+        put_object("news-scraper/latest/news-scraper")
+        PY
