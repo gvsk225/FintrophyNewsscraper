@@ -375,7 +375,7 @@ impl RssScraper {
 
             let publisher = entry
                 .source
-                .and_then(|s| s.title.map(|t| t.content.trim().to_string()))
+                .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| feed_cfg.source.to_string());
 
