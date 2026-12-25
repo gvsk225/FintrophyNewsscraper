@@ -2,6 +2,8 @@ use std::sync::OnceLock;
 
 use regex::Regex;
 
+use crate::scraper::quality::is_routine_nse_compliance;
+
 fn shareholder_meeting_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
@@ -63,7 +65,17 @@ fn board_re() -> &'static Regex {
 }
 
 /// Classifies an article into (category, importance) where importance is "important" or "normal".
+/// Routine boilerplate NSE compliance filings (loss of share certificates, trading window closure,
+/// newspaper publications, Reg 74(5), etc.) are downgraded to `("compliance", "normal")` so
+/// `importance=important` stays high-signal for portfolio monitoring.
 pub fn classify(text: &str, source: &str, default_category: &str) -> (&'static str, &'static str) {
+    let src_up = source.to_ascii_uppercase();
+    let is_official = src_up.contains("NSE") || src_up.contains("BSE");
+
+    if is_official && default_category == "announcement" && is_routine_nse_compliance(text) {
+        return ("compliance", "normal");
+    }
+
     let category = if shareholder_meeting_re().is_match(text) {
         "shareholders_meeting"
     } else if deal_merger_re().is_match(text) {
@@ -84,8 +96,6 @@ pub fn classify(text: &str, source: &str, default_category: &str) -> (&'static s
         }
     };
 
-    let src_up = source.to_ascii_uppercase();
-    let is_official = src_up.contains("NSE") || src_up.contains("BSE");
     let important = is_official
         || matches!(
             category,

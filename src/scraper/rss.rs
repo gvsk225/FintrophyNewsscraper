@@ -7,16 +7,26 @@ use chrono::Utc;
 use regex::Regex;
 use reqwest::header::{HeaderMap, HeaderValue, ACCEPT};
 use reqwest::Client;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use crate::config::Config;
 use crate::models::{truncate_chars, NewArticle};
 use crate::scraper::classify::classify;
+use crate::scraper::dedup::canonicalize_url;
+use crate::scraper::quality::{evaluate_article, QualityVerdict};
 use crate::scraper::symbols::SymbolIndex;
 
 struct FeedConfig {
     url: &'static str,
     source: &'static str,
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct RssFilterStats {
+    pub raw_entries: usize,
+    pub accepted: usize,
+    pub rejected_spam: usize,
+    pub rejected_low_signal: usize,
 }
 
 const RSS_FEEDS: &[FeedConfig] = &[
@@ -64,25 +74,22 @@ const RSS_FEEDS: &[FeedConfig] = &[
         url: "https://www.business-standard.com/rss/companies-101.rss",
         source: "Business Standard",
     },
-];
-
-const DISALLOWED_SOURCES: &[&str] = &[
-    "alice blue", "kalkine media", "kalkine india", "kalkine", "goodreturns", "good returns",
-    "dhanam online", "equitypandit", "bizzbuzz", "insider monkey",
-    "investorgain", "facebook", "youtube", "twitter", "x.com", "linkedin",
-    "reddit", "quora", "liquide blog", "liquide", "cardekho", "team-bhp", "bikewale",
-    "carwale", "bikeadvice", "ign", "carnewschina", "mezha", "9to5google", "securityweek",
-    "cybernews", "prop news time", "multibagg ai", "capital fm africa", "the newsman of india",
-];
-
-const NOISE_KEYWORDS: &[&str] = &[
-    "astrology", "horoscope", "rashi", "rashifal", "zodiac", "tarot",
-    "jackpot share", "jackpot stock", "multibagger next week", "target price prediction 2030",
-    "target price prediction 2040", "top 5 penny stocks", "cryptocurrency price prediction",
-    "bitcoin to hit", "meme coin", "best crypto", "guaranteed profit", "lucky numbers",
-    "clerk", "prelims", "admit card", "exam result", "syllabus", "recruitment", "hall ticket",
-    "stocks to buy", "trade spotlight", "upcoming dividend stocks", "shares to watch",
-    "top 35 stocks", "top 10 stocks", "stocks in focus today", "hot stocks to buy",
+    FeedConfig {
+        url: "https://www.business-standard.com/rss/markets-106.rss",
+        source: "Business Standard",
+    },
+    FeedConfig {
+        url: "https://economictimes.indiatimes.com/markets/stocks/earnings/rssfeeds/2146843.cms",
+        source: "Economic Times",
+    },
+    FeedConfig {
+        url: "https://news.google.com/rss/search?q=NSE+OR+BSE+(promoter+stake+OR+bulk+deal+OR+credit+rating+OR+CRISIL+OR+ICRA+OR+CARE+OR+buyback+OR+rights+issue)&hl=en-IN&gl=IN&ceid=IN:en",
+        source: "Google News",
+    },
+    FeedConfig {
+        url: "https://news.google.com/rss/search?q=NSE+OR+BSE+(capex+OR+guidance+OR+demerger+OR+NCLT+OR+SEBI+order+OR+tax+notice+OR+resignation)&hl=en-IN&gl=IN&ceid=IN:en",
+        source: "Google News",
+    },
 ];
 
 const AMBIGUOUS_TICKERS: &[&str] = &[
@@ -102,25 +109,6 @@ fn ticker_token_re() -> &'static Regex {
 fn publisher_suffix_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| Regex::new(r"\s+-\s+[^-]+$").expect("valid publisher suffix regex"))
-}
-
-pub fn is_spam_or_noise(text: &str) -> bool {
-    let lower = text.to_lowercase();
-    NOISE_KEYWORDS.iter().any(|k| lower.contains(k))
-}
-
-fn is_disallowed_source(publisher: &str) -> bool {
-    let lower = publisher.to_lowercase();
-    DISALLOWED_SOURCES.iter().any(|bad| lower.contains(bad))
-}
-
-fn is_clickbait_price_check(headline: &str) -> bool {
-    let lower = headline.to_lowercase();
-    lower.contains("share price today")
-        && lower.contains("chart")
-        && !["profit", "result", "dividend", "order", "deal"]
-            .iter()
-            .any(|k| lower.contains(k))
 }
 
 fn clean_html_summary(raw: &str) -> String {
@@ -228,21 +216,34 @@ impl RssScraper {
         Ok(Self { client })
     }
 
-    pub async fn fetch_all(&self, index: &SymbolIndex) -> Vec<NewArticle> {
+    pub async fn fetch_all(&self, index: &SymbolIndex) -> (Vec<(NewArticle, i32)>, RssFilterStats) {
         let fetched_at = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
         let mut articles = Vec::new();
+        let mut total_stats = RssFilterStats::default();
 
         for feed in RSS_FEEDS {
             match self.fetch_feed(feed, index, &fetched_at).await {
-                Ok(items) => articles.extend(items),
+                Ok((items, st)) => {
+                    total_stats.raw_entries += st.raw_entries;
+                    total_stats.accepted += st.accepted;
+                    total_stats.rejected_spam += st.rejected_spam;
+                    total_stats.rejected_low_signal += st.rejected_low_signal;
+                    articles.extend(items);
+                }
                 Err(err) => {
                     warn!(url = feed.url, source = feed.source, error = %err, "rss feed scrape failed");
                 }
             }
         }
 
-        info!(count = articles.len(), "rss feeds scraped");
-        articles
+        info!(
+            raw = total_stats.raw_entries,
+            accepted = total_stats.accepted,
+            rejected_spam = total_stats.rejected_spam,
+            rejected_low_signal = total_stats.rejected_low_signal,
+            "rss feeds scraped and quality-filtered"
+        );
+        (articles, total_stats)
     }
 
     async fn fetch_feed(
@@ -250,24 +251,27 @@ impl RssScraper {
         feed_cfg: &FeedConfig,
         index: &SymbolIndex,
         fetched_at: &str,
-    ) -> anyhow::Result<Vec<NewArticle>> {
+    ) -> anyhow::Result<(Vec<(NewArticle, i32)>, RssFilterStats)> {
         let resp = self.client.get(feed_cfg.url).send().await?;
         if !resp.status().is_success() {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), RssFilterStats::default()));
         }
 
         let bytes = resp.bytes().await?;
         let parsed = feed_rs::parser::parse(Cursor::new(bytes))?;
         let mut out = Vec::new();
+        let mut stats = RssFilterStats::default();
 
         for entry in parsed.entries {
+            stats.raw_entries += 1;
+
             let Some(title_text) = entry.title.map(|t| t.content) else { continue };
             let decoded_title = html_escape::decode_html_entities(&title_text).trim().to_string();
             if decoded_title.is_empty() {
                 continue;
             }
 
-            let Some(url) = entry
+            let Some(raw_url) = entry
                 .links
                 .into_iter()
                 .map(|l| l.href.trim().to_string())
@@ -275,20 +279,13 @@ impl RssScraper {
             else {
                 continue;
             };
-
-            if is_spam_or_noise(&decoded_title) || is_clickbait_price_check(&decoded_title) {
-                continue;
-            }
+            let url = canonicalize_url(&raw_url, false);
 
             let publisher = entry
                 .source
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| feed_cfg.source.to_string());
-
-            if is_disallowed_source(&publisher) {
-                continue;
-            }
 
             let clean_title = if feed_cfg.source == "Google News" {
                 publisher_suffix_re().replace(&decoded_title, "").trim().to_string()
@@ -307,11 +304,34 @@ impl RssScraper {
             };
 
             let symbol = find_symbol(&search_text, index);
+            let (category, importance) = classify(&search_text, &publisher, "general");
+
+            // Multi-factor spam, URL-path, clickbait, and portfolio-signal quality gate
+            let quality_score = match evaluate_article(
+                &clean_title,
+                summary.as_deref(),
+                &publisher,
+                &url,
+                symbol.as_deref(),
+                category,
+            ) {
+                QualityVerdict::Accept { score } => score,
+                QualityVerdict::RejectSpam(reason) => {
+                    stats.rejected_spam += 1;
+                    debug!(reason = reason, source = %publisher, title = %clean_title, "dropped spam article");
+                    continue;
+                }
+                QualityVerdict::RejectLowSignal(score) => {
+                    stats.rejected_low_signal += 1;
+                    debug!(score = score, source = %publisher, title = %clean_title, "dropped low-signal article");
+                    continue;
+                }
+            };
+
             let (isin, bse_code) = match symbol.as_deref() {
                 Some(sym) => index.lookup_ids(sym),
                 None => (None, None),
             };
-            let (category, importance) = classify(&search_text, &publisher, "general");
 
             let published_at = entry
                 .published
@@ -319,22 +339,26 @@ impl RssScraper {
                 .map(|dt| dt.with_timezone(&Utc).format("%Y-%m-%dT%H:%M:%SZ").to_string())
                 .unwrap_or_else(|| fetched_at.to_string());
 
-            out.push(NewArticle {
-                url,
-                symbol,
-                isin,
-                bse_code,
-                source: publisher,
-                category: category.to_string(),
-                importance: importance.to_string(),
-                title: clean_title,
-                summary,
-                published_at,
-                fetched_at: fetched_at.to_string(),
-            });
+            stats.accepted += 1;
+            out.push((
+                NewArticle {
+                    url,
+                    symbol,
+                    isin,
+                    bse_code,
+                    source: publisher,
+                    category: category.to_string(),
+                    importance: importance.to_string(),
+                    title: clean_title,
+                    summary,
+                    published_at,
+                    fetched_at: fetched_at.to_string(),
+                },
+                quality_score,
+            ));
         }
 
-        Ok(out)
+        Ok((out, stats))
     }
 }
 
@@ -343,12 +367,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_filters_and_html_cleaning() {
-        assert!(is_spam_or_noise("Top 5 penny stocks to buy for jackpot share"));
-        assert!(!is_spam_or_noise("TCS Q3 net profit rises 12% YoY"));
-        assert!(is_disallowed_source("Kalkine India"));
-        assert!(!is_disallowed_source("Economic Times"));
-        assert!(is_clickbait_price_check("TCS share price today live chart"));
+    fn test_clean_html_summary() {
         assert_eq!(
             clean_html_summary("<p>Profit <b>jumps</b> &amp; rises</p>"),
             "Profit jumps & rises"

@@ -13,6 +13,10 @@ pub struct Config {
     pub http_timeout_secs: u64,
     pub user_agent: String,
     pub symbols_csv_path: Option<String>,
+    pub telegram_bot_token: String,
+    pub telegram_chat_id: String,
+    pub notify_interval_secs: u64,
+    pub public_health_url: String,
 }
 
 impl Config {
@@ -72,6 +76,22 @@ impl Config {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
 
+        let telegram_bot_token = env::var("TELEGRAM_BOT_TOKEN").unwrap_or_default();
+        let telegram_chat_id = env::var("TELEGRAM_NEWS_CHAT_ID")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| env::var("TELEGRAM_CHAT_ID").ok())
+            .unwrap_or_default();
+
+        let notify_interval_secs = env::var("NOTIFY_INTERVAL_SECS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .filter(|&v| v > 0)
+            .unwrap_or(3600);
+
+        let public_health_url = env::var("PUBLIC_HEALTH_URL")
+            .unwrap_or_else(|_| "https://news-api.sureshsoft.space/health".to_string());
+
         Self {
             db_path,
             port,
@@ -84,6 +104,10 @@ impl Config {
             http_timeout_secs,
             user_agent,
             symbols_csv_path,
+            telegram_bot_token,
+            telegram_chat_id,
+            notify_interval_secs,
+            public_health_url,
         }
     }
 }

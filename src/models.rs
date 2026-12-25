@@ -59,12 +59,15 @@ pub struct NewArticle {
     pub fetched_at: String,   // ISO-8601 UTC: YYYY-MM-DDTHH:MM:SSZ
 }
 
-/// Lightweight projection of existing DB rows used for cross-feed deduplication.
+/// Lightweight projection of existing DB rows used for 6-stage cross-feed deduplication.
 #[derive(Debug, Clone)]
 pub struct ExistingArticleRef {
+    pub url: String,
     pub symbol: Option<String>,
+    pub isin: Option<String>,
+    pub category: String,
     pub title: String,
-    #[allow(dead_code)]
+    pub summary: Option<String>,
     pub source: String,
     pub published_at: String,
 }

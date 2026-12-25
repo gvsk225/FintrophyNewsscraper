@@ -2,6 +2,7 @@ mod api;
 mod config;
 mod db;
 mod models;
+mod notify;
 mod scraper;
 
 use std::net::SocketAddr;

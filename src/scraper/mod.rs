@@ -1,152 +1,27 @@
 pub mod classify;
+pub mod dedup;
 pub mod nse;
+pub mod quality;
 pub mod rss;
 pub mod symbols;
 
-use std::collections::{HashMap, HashSet};
-use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-use regex::Regex;
 use tokio::sync::watch;
 use tokio::time::interval;
 use tracing::{error, info};
 
 use crate::config::Config;
 use crate::db::Database;
-use crate::models::{ExistingArticleRef, NewArticle};
+use crate::models::NewArticle;
+use crate::notify::{format_hourly_status, TelegramNotifier};
+use crate::scraper::dedup::deduplicate_batch;
 use crate::scraper::nse::NseScraper;
 use crate::scraper::rss::RssScraper;
 use crate::scraper::symbols::{try_refresh_symbols, SymbolIndex};
 
-const STOP_WORDS: &[&str] = &[
-    "in", "the", "a", "an", "on", "for", "at", "by", "with", "is", "are", "of",
-    "to", "and", "from", "ltd", "limited", "share", "price", "stock", "shares",
-    "today", "live", "updates", "market", "news", "report", "reports", "latest",
-    "day", "company", "india", "bse", "nse", "analysts", "maintain", "buy", "sell",
-];
-
 const SYMBOL_REFRESH_INTERVAL: Duration = Duration::from_secs(24 * 3600);
-
-fn source_priority(source: &str) -> u8 {
-    match source.to_ascii_uppercase().as_str() {
-        "NSE" => 100,
-        "NSE CORPORATE ACTION" => 95,
-        "ECONOMIC TIMES" => 80,
-        "BUSINESS STANDARD" => 75,
-        "MONEYCONTROL" => 70,
-        "LIVEMINT" => 65,
-        "NDTV PROFIT" => 60,
-        "REUTERS" => 55,
-        "GOOGLE NEWS" => 50,
-        _ => 50,
-    }
-}
-
-fn boilerplate_re() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| {
-        Regex::new(
-            r"(?i)\s*[-|:]\s*(Economic Times|Moneycontrol|Livemint|NDTV Profit|Business Standard|Reuters|Bloomberg|Times of India|Mint|Zee Business|Financial Express).*$",
-        )
-        .expect("valid boilerplate regex")
-    })
-}
-
-fn liveblog_prefix_re() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| {
-        Regex::new(r"(?i)^(live updates|stock price live|market highlights|share price today)\s*[:|-]\s*")
-            .expect("valid liveblog prefix regex")
-    })
-}
-
-fn token_re() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"[a-z0-9]{2,}").expect("valid token regex"))
-}
-
-fn normalize_title_tokens(title: &str) -> HashSet<String> {
-    let no_pub = boilerplate_re().replace(title, "");
-    let clean = liveblog_prefix_re().replace(&no_pub, "");
-    let lower = clean.to_lowercase();
-
-    token_re()
-        .find_iter(&lower)
-        .map(|m| m.as_str())
-        .filter(|tok| !STOP_WORDS.contains(tok))
-        .map(str::to_string)
-        .collect()
-}
-
-fn is_liveblog(title: &str) -> bool {
-    let lower = title.to_lowercase();
-    lower.contains("live update")
-        || lower.contains("share price today live")
-        || lower.contains("stock price live")
-}
-
-fn is_jaccard_duplicate(a: &HashSet<String>, b: &HashSet<String>, threshold: f64) -> bool {
-    if a.is_empty() || b.is_empty() {
-        return false;
-    }
-    let intersection = a.intersection(b).count();
-    let union = a.union(b).count();
-    if union == 0 {
-        return false;
-    }
-    (intersection as f64 / union as f64) >= threshold
-}
-
-struct SeenEntry {
-    tokens: HashSet<String>,
-    date_key: String,
-    is_liveblog: bool,
-}
-
-pub fn deduplicate_batch(
-    mut candidates: Vec<NewArticle>,
-    existing: &[ExistingArticleRef],
-) -> Vec<NewArticle> {
-    let mut seen_by_key: HashMap<String, Vec<SeenEntry>> = HashMap::new();
-
-    for art in existing {
-        let key = art.symbol.as_deref().unwrap_or("MARKET").to_string();
-        let date_key = art.published_at.chars().take(10).collect();
-        seen_by_key.entry(key).or_default().push(SeenEntry {
-            tokens: normalize_title_tokens(&art.title),
-            date_key,
-            is_liveblog: is_liveblog(&art.title),
-        });
-    }
-
-    candidates.sort_by_key(|a| std::cmp::Reverse(source_priority(&a.source)));
-
-    let mut unique = Vec::with_capacity(candidates.len());
-    for cand in candidates {
-        let key = cand.symbol.as_deref().unwrap_or("MARKET").to_string();
-        let tokens = normalize_title_tokens(&cand.title);
-        let cand_liveblog = is_liveblog(&cand.title);
-        let date_key: String = cand.published_at.chars().take(10).collect();
-
-        let entries = seen_by_key.entry(key).or_default();
-        let dup = entries.iter().any(|seen| {
-            (cand_liveblog && seen.is_liveblog && seen.date_key == date_key)
-                || is_jaccard_duplicate(&seen.tokens, &tokens, 0.50)
-        });
-
-        if !dup {
-            entries.push(SeenEntry {
-                tokens,
-                date_key,
-                is_liveblog: cand_liveblog,
-            });
-            unique.push(cand);
-        }
-    }
-
-    unique
-}
+const DEDUP_LOOKBACK_DAYS: i64 = 4;
 
 async fn load_or_refresh_symbols(
     cfg: &Config,
@@ -202,6 +77,15 @@ pub async fn run_scraper_loop(
     let mut last_symbol_refresh: Option<Instant> = None;
     let mut did_backfill = false;
 
+    let notifier = TelegramNotifier::from_env_values(&cfg.telegram_bot_token, &cfg.telegram_chat_id);
+    if notifier.is_some() {
+        info!(interval_secs = cfg.notify_interval_secs, "telegram hourly status notifications enabled");
+    }
+    let notify_interval = Duration::from_secs(cfg.notify_interval_secs);
+    let mut last_notify_at: Option<Instant> = None;
+    let mut new_since_notify = 0usize;
+    let mut important_since_notify = 0usize;
+
     let mut ticker = interval(Duration::from_secs(cfg.scrape_interval_secs));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
@@ -224,7 +108,40 @@ pub async fn run_scraper_loop(
                     None
                 };
 
-                run_single_cycle(&mut nse, &rss, &db, &symbol_index, lookback_override).await;
+                let (inserted, important_count) = run_single_cycle(&mut nse, &rss, &db, &symbol_index, lookback_override).await;
+                new_since_notify += inserted;
+                important_since_notify += important_count;
+
+                if let Some(ref tg) = notifier {
+                    let should_send = last_notify_at
+                        .map(|t| t.elapsed() >= notify_interval)
+                        .unwrap_or(true);
+                    if should_send {
+                        let db_stats = db.clone();
+                        if let Ok(Ok((rows, syms, bytes))) = tokio::task::spawn_blocking(move || {
+                            Ok::<_, anyhow::Error>((
+                                db_stats.count_rows()?,
+                                db_stats.count_symbols()?,
+                                db_stats.size_bytes(),
+                            ))
+                        })
+                        .await
+                        {
+                            let msg = format_hourly_status(
+                                rows,
+                                new_since_notify,
+                                important_since_notify,
+                                syms,
+                                bytes,
+                                &cfg.public_health_url,
+                            );
+                            tg.send_html(&msg).await;
+                            new_since_notify = 0;
+                            important_since_notify = 0;
+                            last_notify_at = Some(Instant::now());
+                        }
+                    }
+                }
             }
             _ = shutdown.changed() => {
                 info!("scraper loop shutting down gracefully");
@@ -240,8 +157,8 @@ async fn run_single_cycle(
     db: &Database,
     symbol_index: &SymbolIndex,
     lookback_override: Option<i64>,
-) {
-    let mut candidates = match lookback_override {
+) -> (usize, usize) {
+    let mut nse_articles = match lookback_override {
         Some(days) => {
             info!(days = days, "running initial NSE 6-month backfill");
             nse.fetch_with_lookback(days).await
@@ -250,7 +167,7 @@ async fn run_single_cycle(
     };
 
     // Enrich NSE articles with unified ISIN + BSE Security Code
-    for art in &mut candidates {
+    for art in &mut nse_articles {
         if art.isin.is_none() {
             if let Some(ref sym) = art.symbol {
                 let (isin, bse_code) = symbol_index.lookup_ids(sym);
@@ -260,17 +177,29 @@ async fn run_single_cycle(
         }
     }
 
-    let rss_items = rss.fetch_all(symbol_index).await;
+    let mut candidates: Vec<(NewArticle, i32)> = nse_articles
+        .into_iter()
+        .map(|art| {
+            let score = if art.importance == "important" { 100 } else { 40 };
+            (art, score)
+        })
+        .collect();
+
+    let (rss_items, rss_stats) = rss.fetch_all(symbol_index).await;
     candidates.extend(rss_items);
 
     let total_candidates = candidates.len();
     if total_candidates == 0 {
-        info!("scrape cycle complete: 0 candidates fetched");
-        return;
+        info!(
+            rss_spam = rss_stats.rejected_spam,
+            rss_low_signal = rss_stats.rejected_low_signal,
+            "scrape cycle complete: 0 candidates accepted"
+        );
+        return (0, 0);
     }
 
     let db_for_dedup = db.clone();
-    let existing = match tokio::task::spawn_blocking(move || db_for_dedup.recent_for_dedup(3)).await {
+    let existing = match tokio::task::spawn_blocking(move || db_for_dedup.recent_for_dedup(DEDUP_LOOKBACK_DAYS)).await {
         Ok(Ok(rows)) => rows,
         Ok(Err(err)) => {
             error!(error = %err, "failed to load recent rows for deduplication");
@@ -282,20 +211,39 @@ async fn run_single_cycle(
         }
     };
 
-    let unique = deduplicate_batch(candidates, &existing);
+    let (unique, dedup_stats) = deduplicate_batch(candidates, &existing);
     let unique_count = unique.len();
+    let important_count = unique.iter().filter(|a| a.importance == "important").count();
 
     let db_for_insert = db.clone();
     match tokio::task::spawn_blocking(move || db_for_insert.insert_batch(&unique)).await {
         Ok(Ok(inserted)) => {
             info!(
                 candidates = total_candidates,
+                rss_spam = rss_stats.rejected_spam,
+                rss_low_signal = rss_stats.rejected_low_signal,
+                dedup_total = dedup_stats.total_dropped(),
+                dedup_url = dedup_stats.url_dups,
+                dedup_exact = dedup_stats.exact_fp_dups,
+                dedup_simhash = dedup_stats.simhash_dups,
+                dedup_similarity = dedup_stats.similarity_dups,
+                dedup_numeric = dedup_stats.numeric_event_dups,
+                dedup_liveblog = dedup_stats.liveblog_dups,
+                dedup_market_wrap = dedup_stats.market_wrap_dups,
+                dedup_cross_bucket = dedup_stats.cross_bucket_dups,
                 after_dedup = unique_count,
                 inserted = inserted,
                 "scrape cycle complete"
             );
+            (inserted, if inserted > 0 { important_count.min(inserted) } else { 0 })
         }
-        Ok(Err(err)) => error!(error = %err, "failed to insert scraped articles"),
-        Err(err) => error!(error = %err, "blocking task panic inserting articles"),
+        Ok(Err(err)) => {
+            error!(error = %err, "failed to insert scraped articles");
+            (0, 0)
+        }
+        Err(err) => {
+            error!(error = %err, "blocking task panic inserting articles");
+            (0, 0)
+        }
     }
 }

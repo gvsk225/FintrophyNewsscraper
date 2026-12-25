@@ -239,17 +239,21 @@ impl Database {
         let conn = self.conn.lock().expect("sqlite mutex poisoned");
         let window = format!("-{days} days");
         let mut stmt = conn.prepare(
-            "SELECT symbol, title, source, published_at
+            "SELECT url, symbol, isin, category, title, summary, source, published_at
              FROM news
              WHERE published_at >= strftime('%Y-%m-%dT%H:%M:%SZ', 'now', ?1)",
         )?;
         let rows = stmt
             .query_map(params![window], |row| {
                 Ok(ExistingArticleRef {
-                    symbol: row.get(0)?,
-                    title: row.get(1)?,
-                    source: row.get(2)?,
-                    published_at: row.get(3)?,
+                    url: row.get(0)?,
+                    symbol: row.get(1)?,
+                    isin: row.get(2)?,
+                    category: row.get(3)?,
+                    title: row.get(4)?,
+                    summary: row.get(5)?,
+                    source: row.get(6)?,
+                    published_at: row.get(7)?,
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
