@@ -1,16 +1,46 @@
 use serde::Serialize;
 
-/// Record returned by GET /news (matches schema.sql columns).
+/// Record returned by GET /news (full mode).
 #[derive(Debug, Clone, Serialize)]
 pub struct NewsRecord {
     pub id: i64,
     pub url: String,
     pub symbol: Option<String>,
+    pub isin: Option<String>,
+    pub bse_code: Option<String>,
     pub source: String,
+    pub category: String,
+    pub importance: String,
     pub title: String,
     pub summary: Option<String>,
     pub published_at: String,
     pub fetched_at: String,
+}
+
+/// Concise one-line record returned by GET /news?format=compact.
+#[derive(Debug, Clone, Serialize)]
+pub struct CompactNewsRecord {
+    pub symbol: Option<String>,
+    pub isin: Option<String>,
+    pub bse_code: Option<String>,
+    pub source: String,
+    pub category: String,
+    pub importance: String,
+    pub line: String,
+    pub url: String,
+    pub published_at: String,
+}
+
+/// Unified NSE + BSE equity symbol collated by ISIN from FYERS Symbol Master.
+#[derive(Debug, Clone, Serialize)]
+pub struct SymbolRecord {
+    pub isin: String,
+    pub symbol: String,
+    pub bse_symbol: Option<String>,
+    pub bse_code: Option<String>,
+    pub company_name: String,
+    pub exchange: String,
+    pub updated_at: String,
 }
 
 /// Candidate article produced by scrapers prior to deduplication & DB insertion.
@@ -18,7 +48,11 @@ pub struct NewsRecord {
 pub struct NewArticle {
     pub url: String,
     pub symbol: Option<String>,
+    pub isin: Option<String>,
+    pub bse_code: Option<String>,
     pub source: String,
+    pub category: String,
+    pub importance: String,
     pub title: String,
     pub summary: Option<String>,
     pub published_at: String, // ISO-8601 UTC: YYYY-MM-DDTHH:MM:SSZ

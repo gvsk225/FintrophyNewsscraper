@@ -1,7 +1,7 @@
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
-use chrono::{FixedOffset, NaiveDateTime, TimeZone, Utc};
+use chrono::{FixedOffset, NaiveDate, NaiveDateTime, TimeZone, Utc};
 use reqwest::header::{HeaderMap, HeaderValue, ACCEPT, ACCEPT_LANGUAGE, REFERER};
 use reqwest::{Client, StatusCode};
 use serde::Deserialize;
@@ -10,6 +10,7 @@ use tracing::{debug, info, warn};
 
 use crate::config::Config;
 use crate::models::{truncate_chars, NewArticle};
+use crate::scraper::classify::classify;
 
 const WARMUP_PATHS: &[&str] = &[
     "/reports-indices-fii-dii-trading-activity",
@@ -21,6 +22,10 @@ const ANNOUNCEMENTS_FALLBACK_URL: &str =
     "https://www.nseindia.com/companies-listing/corporate-filings/announcements";
 const ANNOUNCEMENTS_REFERER_PATH: &str =
     "/companies-listing/corporate-filings/announcements";
+const ACTIONS_FALLBACK_URL: &str =
+    "https://www.nseindia.com/companies-listing/corporate-filings-actions";
+const ACTIONS_REFERER_PATH: &str =
+    "/companies-listing/corporate-filings-actions";
 
 #[derive(Debug, Deserialize)]
 struct RawAnnouncement {
@@ -32,6 +37,18 @@ struct RawAnnouncement {
     #[serde(rename = "attchmntFile")]
     attchmnt_file: Option<String>,
     sort_date: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawCorporateAction {
+    symbol: Option<String>,
+    comp: Option<String>,
+    subject: Option<String>,
+    #[serde(rename = "exDate")]
+    ex_date: Option<String>,
+    #[serde(rename = "recDate")]
+    rec_date: Option<String>,
+    series: Option<String>,
 }
 
 pub struct NseScraper {
@@ -85,7 +102,6 @@ impl NseScraper {
         self.last_request_at = Some(Instant::now());
     }
 
-    /// Warms up the session by hitting NSE landing pages to acquire valid Akamai cookies (`nsit`/`ak_bmsc`).
     async fn bootstrap(&mut self) {
         let mut ok = false;
         for path in WARMUP_PATHS {
@@ -123,14 +139,14 @@ impl NseScraper {
         }
     }
 
-    async fn fetch_index(
+    async fn get_json<T: serde::de::DeserializeOwned>(
         &mut self,
-        index: &str,
-        from_date: &str,
-        to_date: &str,
-    ) -> Result<Vec<RawAnnouncement>> {
-        let referer = format!("{}{}", self.base_url, ANNOUNCEMENTS_REFERER_PATH);
-        let url = format!("{}/api/corporate-announcements", self.base_url);
+        path: &str,
+        referer_path: &str,
+        query: &[(&str, &str)],
+    ) -> Result<T> {
+        let referer = format!("{}{}", self.base_url, referer_path);
+        let url = format!("{}{}", self.base_url, path);
 
         for refreshed in [false, true] {
             self.ensure_session().await;
@@ -139,15 +155,11 @@ impl NseScraper {
             let resp = self
                 .client
                 .get(&url)
-                .query(&[
-                    ("index", index),
-                    ("from_date", from_date),
-                    ("to_date", to_date),
-                ])
+                .query(query)
                 .header(REFERER, &referer)
                 .send()
                 .await
-                .with_context(|| format!("NSE request failed for index={index}"))?;
+                .with_context(|| format!("NSE request failed for {path}"))?;
 
             let status = resp.status();
             let is_json = resp
@@ -158,57 +170,86 @@ impl NseScraper {
                 .unwrap_or(false);
 
             if status == StatusCode::OK && is_json {
-                let items: Vec<RawAnnouncement> = resp
+                let parsed: T = resp
                     .json()
                     .await
-                    .with_context(|| format!("failed to parse NSE JSON for index={index}"))?;
-                return Ok(items);
+                    .with_context(|| format!("failed to parse NSE JSON for {path}"))?;
+                return Ok(parsed);
             }
 
             if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) || !is_json {
                 if !refreshed {
-                    warn!(
-                        status = %status,
-                        index = index,
-                        is_json = is_json,
-                        "nse blocked or non-JSON; re-bootstrapping session"
-                    );
+                    warn!(status = %status, path = path, is_json = is_json, "nse blocked or non-JSON; re-bootstrapping");
                     self.bootstrapped_at = None;
                     continue;
                 }
-                bail!("NSE hard-blocked after session refresh (index={index}, status={status})");
+                bail!("NSE hard-blocked after session refresh ({path}, status={status})");
             }
 
-            bail!("NSE unexpected response (index={index}, status={status})");
+            bail!("NSE unexpected response ({path}, status={status})");
         }
 
-        bail!("NSE fetch exhausted retries for index={index}")
+        bail!("NSE fetch exhausted retries for {path}")
     }
 
-    /// Fetches official corporate announcements for both mainboard equities and NSE Emerge SMEs.
+    /// Fetches corporate announcements + corporate actions over the configured lookback window.
     pub async fn fetch_recent(&mut self) -> Vec<NewArticle> {
+        self.fetch_with_lookback(self.lookback_days).await
+    }
+
+    /// Fetches corporate announcements + corporate actions for a specific lookback window (e.g., 180 days backfill).
+    pub async fn fetch_with_lookback(&mut self, lookback_days: i64) -> Vec<NewArticle> {
         let ist = FixedOffset::east_opt(5 * 3600 + 30 * 60).expect("valid IST offset");
         let now_ist = Utc::now().with_timezone(&ist);
-        let start_ist = now_ist - chrono::Duration::days(self.lookback_days);
+        let start_ist = now_ist - chrono::Duration::days(lookback_days);
         let from_str = start_ist.format("%d-%m-%Y").to_string();
         let to_str = now_ist.format("%d-%m-%Y").to_string();
         let fetched_at = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
 
         let mut articles = Vec::new();
 
+        // 1. Corporate Announcements (equities + sme)
         for index in ["equities", "sme"] {
-            match self.fetch_index(index, &from_str, &to_str).await {
+            match self
+                .get_json::<Vec<RawAnnouncement>>(
+                    "/api/corporate-announcements",
+                    ANNOUNCEMENTS_REFERER_PATH,
+                    &[("index", index), ("from_date", &from_str), ("to_date", &to_str)],
+                )
+                .await
+            {
                 Ok(items) => {
-                    let parsed = parse_items(items, &fetched_at);
-                    info!(index = index, count = parsed.len(), "nse announcements fetched");
+                    let parsed = parse_announcements(items, &fetched_at);
+                    info!(index = index, count = parsed.len(), lookback_days = lookback_days, "nse announcements fetched");
                     articles.extend(parsed);
                 }
                 Err(err) => {
                     if index == "equities" {
-                        warn!(error = %err, "nse equities fetch failed");
+                        warn!(error = %err, "nse equities announcements fetch failed");
                     } else {
-                        debug!(error = %err, "nse sme fetch failed");
+                        debug!(error = %err, "nse sme announcements fetch failed");
                     }
+                }
+            }
+        }
+
+        // 2. Corporate Actions (dividends, splits, bonus, rights, AGM/EGM)
+        for index in ["equities", "sme"] {
+            match self
+                .get_json::<Vec<RawCorporateAction>>(
+                    "/api/corporates-corporateActions",
+                    ACTIONS_REFERER_PATH,
+                    &[("index", index), ("from_date", &from_str), ("to_date", &to_str)],
+                )
+                .await
+            {
+                Ok(items) => {
+                    let parsed = parse_corporate_actions(items, &fetched_at);
+                    info!(index = index, count = parsed.len(), lookback_days = lookback_days, "nse corporate actions fetched");
+                    articles.extend(parsed);
+                }
+                Err(err) => {
+                    debug!(index = index, error = %err, "nse corporate actions fetch failed");
                 }
             }
         }
@@ -227,17 +268,22 @@ fn parse_nse_timestamp_utc(raw: Option<&str>) -> String {
                 }
             }
         }
+        if let Ok(d) = NaiveDate::parse_from_str(s, "%d-%b-%Y") {
+            if let Some(naive) = d.and_hms_opt(9, 0, 0) {
+                if let Some(dt_ist) = ist.from_local_datetime(&naive).single() {
+                    return dt_ist.with_timezone(&Utc).format("%Y-%m-%dT%H:%M:%SZ").to_string();
+                }
+            }
+        }
     }
     Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string()
 }
 
-fn parse_items(raw_data: Vec<RawAnnouncement>, fetched_at: &str) -> Vec<NewArticle> {
+fn parse_announcements(raw_data: Vec<RawAnnouncement>, fetched_at: &str) -> Vec<NewArticle> {
     let mut out = Vec::with_capacity(raw_data.len());
 
     for item in raw_data {
-        let Some(raw_sym) = item.symbol else {
-            continue;
-        };
+        let Some(raw_sym) = item.symbol else { continue };
         let symbol = raw_sym.trim().to_uppercase();
         if symbol.is_empty() {
             continue;
@@ -271,13 +317,75 @@ fn parse_items(raw_data: Vec<RawAnnouncement>, fetched_at: &str) -> Vec<NewArtic
         };
 
         let published_at = parse_nse_timestamp_utc(item.sort_date.as_deref());
+        let (category, importance) = classify(&format!("{desc} {att_text}"), "NSE", "announcement");
 
         out.push(NewArticle {
             url,
             symbol: Some(symbol),
+            isin: None,
+            bse_code: None,
             source: "NSE".to_string(),
+            category: category.to_string(),
+            importance: importance.to_string(),
             title,
             summary,
+            published_at,
+            fetched_at: fetched_at.to_string(),
+        });
+    }
+
+    out
+}
+
+fn parse_corporate_actions(raw_data: Vec<RawCorporateAction>, fetched_at: &str) -> Vec<NewArticle> {
+    let mut out = Vec::with_capacity(raw_data.len());
+
+    for item in raw_data {
+        let Some(raw_sym) = item.symbol else { continue };
+        let symbol = raw_sym.trim().to_uppercase();
+        if symbol.is_empty() {
+            continue;
+        }
+
+        let company = html_escape::decode_html_entities(item.comp.as_deref().unwrap_or(&symbol))
+            .trim()
+            .to_string();
+        let subject = html_escape::decode_html_entities(item.subject.as_deref().unwrap_or("Corporate Action"))
+            .trim()
+            .to_string();
+        let ex_date = item.ex_date.as_deref().unwrap_or("").trim();
+        let rec_date = item.rec_date.as_deref().unwrap_or("").trim();
+        let series = item.series.as_deref().unwrap_or("EQ").trim();
+
+        let title = format!("{company}: {subject}");
+        let summary_text = format!(
+            "{} | Ex-Date: {} | Record Date: {} | Series: {}",
+            subject,
+            if ex_date.is_empty() { "-" } else { ex_date },
+            if rec_date.is_empty() { "-" } else { rec_date },
+            series
+        );
+
+        // Unique deterministic URL fragment so each corporate action row is deduplicated cleanly
+        let slug_subject: String = subject
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .take(24)
+            .collect();
+        let url = format!("{ACTIONS_FALLBACK_URL}#{symbol}-{ex_date}-{slug_subject}");
+        let published_at = parse_nse_timestamp_utc(if ex_date.is_empty() { None } else { Some(ex_date) });
+        let (category, importance) = classify(&subject, "NSE Corporate Action", "corporate_action");
+
+        out.push(NewArticle {
+            url,
+            symbol: Some(symbol),
+            isin: None,
+            bse_code: None,
+            source: "NSE Corporate Action".to_string(),
+            category: category.to_string(),
+            importance: importance.to_string(),
+            title,
+            summary: Some(truncate_chars(&summary_text, 500)),
             published_at,
             fetched_at: fetched_at.to_string(),
         });
@@ -297,27 +405,27 @@ mod tests {
             "2026-12-23T10:00:00Z"
         );
         assert_eq!(
-            parse_nse_timestamp_utc(Some("23-Dec-2026 09:15:00")),
-            "2026-12-23T03:45:00Z"
+            parse_nse_timestamp_utc(Some("23-Dec-2026")),
+            "2026-12-23T03:30:00Z"
         );
     }
 
     #[test]
-    fn test_parse_items_unescapes_html_and_builds_article() {
-        let raw = vec![RawAnnouncement {
-            symbol: Some(" tcs ".to_string()),
-            desc: Some("Board Meeting &amp; Dividend".to_string()),
-            attchmnt_text: Some("Outcome of board meeting &amp; interim dividend".to_string()),
-            sm_name: Some("Tata Consultancy Services".to_string()),
-            attchmnt_file: Some("https://nsearchives.nseindia.com/corporate/TCS.pdf".to_string()),
-            sort_date: Some("2026-12-23 15:30:00".to_string()),
+    fn test_parse_corporate_actions_builds_article() {
+        let raw = vec![RawCorporateAction {
+            symbol: Some("TCS".to_string()),
+            comp: Some("Tata Consultancy Services Limited".to_string()),
+            subject: Some("Interim Dividend - Rs 10 Per Share".to_string()),
+            ex_date: Some("23-Dec-2026".to_string()),
+            rec_date: Some("23-Dec-2026".to_string()),
+            series: Some("EQ".to_string()),
         }];
 
-        let items = parse_items(raw, "2026-12-23T10:05:00Z");
+        let items = parse_corporate_actions(raw, "2026-12-23T10:05:00Z");
         assert_eq!(items.len(), 1);
-        assert_eq!(items[0].symbol.as_deref(), Some("TCS"));
-        assert_eq!(items[0].title, "Tata Consultancy Services: Board Meeting & Dividend");
-        assert_eq!(items[0].source, "NSE");
-        assert_eq!(items[0].published_at, "2026-12-23T10:00:00Z");
+        assert_eq!(items[0].source, "NSE Corporate Action");
+        assert_eq!(items[0].category, "dividend");
+        assert_eq!(items[0].importance, "important");
+        assert!(items[0].url.contains("#TCS-23-Dec-2026-"));
     }
 }

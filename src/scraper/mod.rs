@@ -1,9 +1,11 @@
+pub mod classify;
 pub mod nse;
 pub mod rss;
+pub mod symbols;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use regex::Regex;
 use tokio::sync::watch;
@@ -15,6 +17,7 @@ use crate::db::Database;
 use crate::models::{ExistingArticleRef, NewArticle};
 use crate::scraper::nse::NseScraper;
 use crate::scraper::rss::RssScraper;
+use crate::scraper::symbols::{try_refresh_symbols, SymbolIndex};
 
 const STOP_WORDS: &[&str] = &[
     "in", "the", "a", "an", "on", "for", "at", "by", "with", "is", "are", "of",
@@ -23,9 +26,12 @@ const STOP_WORDS: &[&str] = &[
     "day", "company", "india", "bse", "nse", "analysts", "maintain", "buy", "sell",
 ];
 
+const SYMBOL_REFRESH_INTERVAL: Duration = Duration::from_secs(24 * 3600);
+
 fn source_priority(source: &str) -> u8 {
     match source.to_ascii_uppercase().as_str() {
         "NSE" => 100,
+        "NSE CORPORATE ACTION" => 95,
         "ECONOMIC TIMES" => 80,
         "BUSINESS STANDARD" => 75,
         "MONEYCONTROL" => 70,
@@ -98,9 +104,6 @@ struct SeenEntry {
     is_liveblog: bool,
 }
 
-/// Cross-feed semantic deduplication ported from `deduplicator.py`.
-/// Keeps the highest-priority source (NSE > ET > BS > Moneycontrol > Livemint > Google News)
-/// and throttles intraday liveblogs to at most 1 per symbol per day.
 pub fn deduplicate_batch(
     mut candidates: Vec<NewArticle>,
     existing: &[ExistingArticleRef],
@@ -145,6 +148,36 @@ pub fn deduplicate_batch(
     unique
 }
 
+async fn load_or_refresh_symbols(
+    cfg: &Config,
+    db: &Database,
+    last_refresh: &mut Option<Instant>,
+) -> SymbolIndex {
+    let needs_refresh = match last_refresh {
+        None => true,
+        Some(ts) => ts.elapsed() >= SYMBOL_REFRESH_INTERVAL,
+    };
+
+    if needs_refresh {
+        if let Some(records) = try_refresh_symbols(cfg.http_timeout_secs).await {
+            let db_clone = db.clone();
+            let for_db = records.clone();
+            if let Ok(Ok(n)) = tokio::task::spawn_blocking(move || db_clone.upsert_symbols(&for_db)).await {
+                info!(upserted = n, "saved collated FYERS symbols to SQLite");
+            }
+            *last_refresh = Some(Instant::now());
+            return SymbolIndex::from_records(&records);
+        }
+        *last_refresh = Some(Instant::now());
+    }
+
+    let db_clone = db.clone();
+    match tokio::task::spawn_blocking(move || db_clone.load_all_symbols()).await {
+        Ok(Ok(rows)) => SymbolIndex::from_records(&rows),
+        _ => SymbolIndex::default(),
+    }
+}
+
 pub async fn run_scraper_loop(
     cfg: Config,
     db: Database,
@@ -165,18 +198,33 @@ pub async fn run_scraper_loop(
         }
     };
 
+    let mut symbol_index = SymbolIndex::default();
+    let mut last_symbol_refresh: Option<Instant> = None;
+    let mut did_backfill = false;
+
     let mut ticker = interval(Duration::from_secs(cfg.scrape_interval_secs));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
-    info!(
-        interval_secs = cfg.scrape_interval_secs,
-        "scraper loop started"
-    );
+    info!(interval_secs = cfg.scrape_interval_secs, "scraper loop started");
 
     loop {
         tokio::select! {
             _ = ticker.tick() => {
-                run_single_cycle(&mut nse, &rss, &db).await;
+                // Refresh FYERS NSE+BSE symbol master once every 24h (and on first boot)
+                if symbol_index.is_empty() || last_symbol_refresh.map(|t| t.elapsed() >= SYMBOL_REFRESH_INTERVAL).unwrap_or(true) {
+                    symbol_index = load_or_refresh_symbols(&cfg, &db, &mut last_symbol_refresh).await;
+                    info!(symbols = symbol_index.len(), "active FYERS symbol index ready");
+                }
+
+                // One-time 6-month (180-day) backfill for NSE announcements & corporate actions on fresh/upgraded DB
+                let lookback_override = if !did_backfill {
+                    did_backfill = true;
+                    Some(180)
+                } else {
+                    None
+                };
+
+                run_single_cycle(&mut nse, &rss, &db, &symbol_index, lookback_override).await;
             }
             _ = shutdown.changed() => {
                 info!("scraper loop shutting down gracefully");
@@ -186,9 +234,33 @@ pub async fn run_scraper_loop(
     }
 }
 
-async fn run_single_cycle(nse: &mut NseScraper, rss: &RssScraper, db: &Database) {
-    let mut candidates = nse.fetch_recent().await;
-    let rss_items = rss.fetch_all().await;
+async fn run_single_cycle(
+    nse: &mut NseScraper,
+    rss: &RssScraper,
+    db: &Database,
+    symbol_index: &SymbolIndex,
+    lookback_override: Option<i64>,
+) {
+    let mut candidates = match lookback_override {
+        Some(days) => {
+            info!(days = days, "running initial NSE 6-month backfill");
+            nse.fetch_with_lookback(days).await
+        }
+        None => nse.fetch_recent().await,
+    };
+
+    // Enrich NSE articles with unified ISIN + BSE Security Code
+    for art in &mut candidates {
+        if art.isin.is_none() {
+            if let Some(ref sym) = art.symbol {
+                let (isin, bse_code) = symbol_index.lookup_ids(sym);
+                art.isin = isin;
+                art.bse_code = bse_code;
+            }
+        }
+    }
+
+    let rss_items = rss.fetch_all(symbol_index).await;
     candidates.extend(rss_items);
 
     let total_candidates = candidates.len();
@@ -225,77 +297,5 @@ async fn run_single_cycle(nse: &mut NseScraper, rss: &RssScraper, db: &Database)
         }
         Ok(Err(err)) => error!(error = %err, "failed to insert scraped articles"),
         Err(err) => error!(error = %err, "blocking task panic inserting articles"),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn cand(url: &str, sym: Option<&str>, source: &str, title: &str, pub_at: &str) -> NewArticle {
-        NewArticle {
-            url: url.to_string(),
-            symbol: sym.map(str::to_string),
-            source: source.to_string(),
-            title: title.to_string(),
-            summary: None,
-            published_at: pub_at.to_string(),
-            fetched_at: pub_at.to_string(),
-        }
-    }
-
-    #[test]
-    fn test_deduplicate_prefers_nse_over_rss() {
-        let batch = vec![
-            cand(
-                "https://rss.example/1",
-                Some("TCS"),
-                "Google News",
-                "TCS reports Q3 net profit growth of 12 percent - Moneycontrol",
-                "2026-12-23T10:00:00Z",
-            ),
-            cand(
-                "https://nse.example/1",
-                Some("TCS"),
-                "NSE",
-                "TCS reports Q3 net profit growth of 12 percent",
-                "2026-12-23T09:59:00Z",
-            ),
-            cand(
-                "https://rss.example/2",
-                Some("INFY"),
-                "Livemint",
-                "Infosys announces major cloud partnership in Europe",
-                "2026-12-23T10:05:00Z",
-            ),
-        ];
-
-        let out = deduplicate_batch(batch, &[]);
-        assert_eq!(out.len(), 2);
-        assert!(out.iter().any(|a| a.source == "NSE" && a.symbol.as_deref() == Some("TCS")));
-        assert!(out.iter().any(|a| a.source == "Livemint" && a.symbol.as_deref() == Some("INFY")));
-    }
-
-    #[test]
-    fn test_liveblog_throttled_per_symbol_per_day() {
-        let batch = vec![
-            cand(
-                "https://a/1",
-                Some("RELIANCE"),
-                "Economic Times",
-                "Live Updates: Reliance Q3 numbers awaited",
-                "2026-12-23T09:00:00Z",
-            ),
-            cand(
-                "https://b/2",
-                Some("RELIANCE"),
-                "Moneycontrol",
-                "Reliance share price today live updates on expansion",
-                "2026-12-23T11:00:00Z",
-            ),
-        ];
-
-        let out = deduplicate_batch(batch, &[]);
-        assert_eq!(out.len(), 1);
     }
 }

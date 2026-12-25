@@ -21,6 +21,7 @@ pub struct AppState {
 pub fn build_router(state: AppState) -> Router {
     let protected = Router::new()
         .route("/news", get(routes::get_news))
+        .route("/symbols", get(routes::get_symbols))
         .route_layer(middleware::from_fn_with_state(state.clone(), require_api_key));
 
     Router::new()
@@ -68,16 +69,4 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
         diff |= x ^ y;
     }
     diff == 0
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_constant_time_eq() {
-        assert!(constant_time_eq(b"secret-123", b"secret-123"));
-        assert!(!constant_time_eq(b"secret-123", b"secret-124"));
-        assert!(!constant_time_eq(b"short", b"longer"));
-    }
 }

@@ -7,6 +7,8 @@ use serde_json::json;
 use tracing::error;
 
 use crate::api::AppState;
+use crate::db::NewsFilter;
+use crate::models::CompactNewsRecord;
 
 const DEFAULT_LIMIT: usize = 50;
 const MAX_LIMIT: usize = 200;
@@ -16,29 +18,56 @@ pub struct HealthResponse {
     pub status: &'static str,
     pub version: &'static str,
     pub db_rows: i64,
+    pub db_size_bytes: u64,
+    pub db_size_mb: f64,
+    pub symbols_count: i64,
 }
 
 #[derive(Debug, Deserialize)]
 pub struct NewsQuery {
     pub symbol: Option<String>,
+    pub isin: Option<String>,
+    pub bse_code: Option<String>,
     pub source: Option<String>,
+    pub category: Option<String>,
+    pub importance: Option<String>,
     pub since: Option<String>,
+    pub limit: Option<usize>,
+    pub format: Option<String>, // "full" (default) or "compact" (one-line display)
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SymbolsQuery {
+    pub q: Option<String>,
     pub limit: Option<usize>,
 }
 
-/// GET /health (No auth required)
+/// GET /health (No auth required) — includes SQLite storage footprint and symbol count
 pub async fn health(State(state): State<AppState>) -> Response {
     let db = state.db.clone();
-    match tokio::task::spawn_blocking(move || db.count_rows()).await {
-        Ok(Ok(db_rows)) => (
-            StatusCode::OK,
-            Json(HealthResponse {
-                status: "ok",
-                version: env!("CARGO_PKG_VERSION"),
-                db_rows,
-            }),
-        )
-            .into_response(),
+    match tokio::task::spawn_blocking(move || {
+        let rows = db.count_rows()?;
+        let symbols = db.count_symbols()?;
+        let bytes = db.size_bytes();
+        Ok::<_, anyhow::Error>((rows, symbols, bytes))
+    })
+    .await
+    {
+        Ok(Ok((db_rows, symbols_count, db_size_bytes))) => {
+            let db_size_mb = ((db_size_bytes as f64) / (1024.0 * 1024.0) * 100.0).round() / 100.0;
+            (
+                StatusCode::OK,
+                Json(HealthResponse {
+                    status: "ok",
+                    version: env!("CARGO_PKG_VERSION"),
+                    db_rows,
+                    db_size_bytes,
+                    db_size_mb,
+                    symbols_count,
+                }),
+            )
+                .into_response()
+        }
         Ok(Err(err)) => {
             error!(error = %err, "health check db query failed");
             (
@@ -64,23 +93,53 @@ pub async fn get_news(
     Query(params): Query<NewsQuery>,
 ) -> Response {
     let limit = params.limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT);
-    let symbol = params.symbol;
-    let source = params.source;
-    let since = params.since;
-    let db = state.db.clone();
+    let compact = params
+        .format
+        .as_deref()
+        .map(|f| f.eq_ignore_ascii_case("compact"))
+        .unwrap_or(false);
 
+    let db = state.db.clone();
     match tokio::task::spawn_blocking(move || {
-        db.query_news(
-            symbol.as_deref(),
-            source.as_deref(),
-            since.as_deref(),
+        db.query_news(&NewsFilter {
+            symbol: params.symbol.as_deref(),
+            isin: params.isin.as_deref(),
+            bse_code: params.bse_code.as_deref(),
+            source: params.source.as_deref(),
+            category: params.category.as_deref(),
+            importance: params.importance.as_deref(),
+            since: params.since.as_deref(),
             limit,
-        )
+        })
     })
     .await
     {
         Ok(Ok(records)) => {
-            let mut resp = (StatusCode::OK, Json(records)).into_response();
+            let mut resp = if compact {
+                let lines: Vec<CompactNewsRecord> = records
+                    .into_iter()
+                    .map(|r| {
+                        let tag = r.symbol.as_deref().unwrap_or("MARKET");
+                        let badge = if r.importance == "important" { "IMPORTANT" } else { "NORMAL" };
+                        let line = format!("[{}] {} | {} | {} ({})", badge, tag, r.category, r.title, r.source);
+                        CompactNewsRecord {
+                            symbol: r.symbol,
+                            isin: r.isin,
+                            bse_code: r.bse_code,
+                            source: r.source,
+                            category: r.category,
+                            importance: r.importance,
+                            line,
+                            url: r.url,
+                            published_at: r.published_at,
+                        }
+                    })
+                    .collect();
+                (StatusCode::OK, Json(lines)).into_response()
+            } else {
+                (StatusCode::OK, Json(records)).into_response()
+            };
+
             resp.headers_mut().insert(
                 header::CACHE_CONTROL,
                 HeaderValue::from_static("public, max-age=60"),
@@ -97,6 +156,41 @@ pub async fn get_news(
         }
         Err(err) => {
             error!(error = %err, "news query blocking task panicked");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": "internal error" })),
+            )
+                .into_response()
+        }
+    }
+}
+
+/// GET /symbols (Requires X-API-Key header) — collated NSE+BSE symbols by ISIN with BSE Security Code
+pub async fn get_symbols(
+    State(state): State<AppState>,
+    Query(params): Query<SymbolsQuery>,
+) -> Response {
+    let limit = params.limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT);
+    let db = state.db.clone();
+    match tokio::task::spawn_blocking(move || db.search_symbols(params.q.as_deref(), limit)).await {
+        Ok(Ok(records)) => {
+            let mut resp = (StatusCode::OK, Json(records)).into_response();
+            resp.headers_mut().insert(
+                header::CACHE_CONTROL,
+                HeaderValue::from_static("public, max-age=300"),
+            );
+            resp
+        }
+        Ok(Err(err)) => {
+            error!(error = %err, "symbols query failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": "database query failed" })),
+            )
+                .into_response()
+        }
+        Err(err) => {
+            error!(error = %err, "symbols query blocking task panicked");
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(json!({ "error": "internal error" })),
