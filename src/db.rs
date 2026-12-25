@@ -23,6 +23,8 @@ pub struct NewsFilter<'a> {
     pub category: Option<&'a str>,
     pub importance: Option<&'a str>,
     pub since: Option<&'a str>,
+    pub sort: Option<&'a str>,  // "latest" (default), "oldest", "importance", "category"
+    pub order: Option<&'a str>, // "desc" (default) or "asc"
     pub limit: usize,
 }
 
@@ -330,8 +332,24 @@ impl Database {
         }
 
         if let Some(cat) = filter.category.map(str::trim).filter(|s| !s.is_empty()) {
-            sql.push_str(" AND LOWER(category) = LOWER(?)");
-            values.push(Value::Text(cat.to_string()));
+            match cat.to_ascii_lowercase().as_str() {
+                "emergency" => {
+                    sql.push_str(" AND LOWER(category) = 'regulatory'");
+                }
+                "normal" => {
+                    sql.push_str(" AND LOWER(importance) = 'normal'");
+                }
+                "important" => {
+                    sql.push_str(" AND LOWER(importance) = 'important'");
+                }
+                "corporate_action" => {
+                    sql.push_str(" AND LOWER(category) IN ('corporate_action', 'dividend')");
+                }
+                other => {
+                    sql.push_str(" AND LOWER(category) = ?");
+                    values.push(Value::Text(other.to_string()));
+                }
+            }
         }
 
         if let Some(imp) = filter.importance.map(str::trim).filter(|s| !s.is_empty()) {
@@ -344,7 +362,28 @@ impl Database {
             values.push(Value::Text(since_ts.to_string()));
         }
 
-        sql.push_str(" ORDER BY published_at DESC LIMIT ?");
+        let dir = if filter
+            .order
+            .map(|o| o.eq_ignore_ascii_case("asc"))
+            .unwrap_or(false)
+        {
+            "ASC"
+        } else {
+            "DESC"
+        };
+
+        let order_clause = match filter.sort.map(|s| s.to_ascii_lowercase()).as_deref() {
+            Some("oldest") => "ORDER BY published_at ASC".to_string(),
+            Some("importance") => format!(
+                "ORDER BY CASE LOWER(importance) WHEN 'important' THEN 0 ELSE 1 END ASC, published_at {dir}"
+            ),
+            Some("category") => format!(
+                "ORDER BY LOWER(category) ASC, published_at {dir}"
+            ),
+            _ => format!("ORDER BY published_at {dir}"),
+        };
+
+        sql.push_str(&format!(" {order_clause} LIMIT ?"));
         values.push(Value::Integer(filter.limit as i64));
 
         let mut stmt = conn.prepare(&sql)?;

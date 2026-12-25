@@ -100,10 +100,16 @@ pub async fn run_scraper_loop(
                     info!(symbols = symbol_index.len(), "active FYERS symbol index ready");
                 }
 
-                // One-time 6-month (180-day) backfill for NSE announcements & corporate actions on fresh/upgraded DB
+                // One-time 6-month (180-day) backfill only on a fresh/small DB (< 1,000 rows)
                 let lookback_override = if !did_backfill {
                     did_backfill = true;
-                    Some(180)
+                    let db_check = db.clone();
+                    let row_count = tokio::task::spawn_blocking(move || db_check.count_rows())
+                        .await
+                        .ok()
+                        .and_then(|r| r.ok())
+                        .unwrap_or(0);
+                    if row_count < 1000 { Some(180) } else { None }
                 } else {
                     None
                 };

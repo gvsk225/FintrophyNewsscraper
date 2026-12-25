@@ -2,6 +2,7 @@ use axum::extract::{Query, State};
 use axum::http::{header, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
+use chrono::{DateTime, FixedOffset};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tracing::error;
@@ -32,6 +33,8 @@ pub struct NewsQuery {
     pub category: Option<String>,
     pub importance: Option<String>,
     pub since: Option<String>,
+    pub sort: Option<String>,   // "latest" (default), "oldest", "importance", "category"
+    pub order: Option<String>,  // "desc" (default) or "asc"
     pub limit: Option<usize>,
     pub format: Option<String>, // "full" (default) or "compact" (one-line display)
 }
@@ -109,6 +112,8 @@ pub async fn get_news(
             category: params.category.as_deref(),
             importance: params.importance.as_deref(),
             since: params.since.as_deref(),
+            sort: params.sort.as_deref(),
+            order: params.order.as_deref(),
             limit,
         })
     })
@@ -116,12 +121,16 @@ pub async fn get_news(
     {
         Ok(Ok(records)) => {
             let mut resp = if compact {
+                let ist = FixedOffset::east_opt(5 * 3600 + 30 * 60).expect("valid IST offset");
                 let lines: Vec<CompactNewsRecord> = records
                     .into_iter()
                     .map(|r| {
                         let tag = r.symbol.as_deref().unwrap_or("MARKET");
                         let badge = if r.importance == "important" { "IMPORTANT" } else { "NORMAL" };
-                        let line = format!("[{}] {} | {} | {} ({})", badge, tag, r.category, r.title, r.source);
+                        let dt_label = DateTime::parse_from_rfc3339(&r.published_at)
+                            .map(|dt| dt.with_timezone(&ist).format("%Y-%m-%d %H:%M IST").to_string())
+                            .unwrap_or_else(|_| r.published_at.clone());
+                        let line = format!("{} | [{}] {} | {} | {} ({})", dt_label, badge, tag, r.category, r.title, r.source);
                         CompactNewsRecord {
                             symbol: r.symbol,
                             isin: r.isin,
