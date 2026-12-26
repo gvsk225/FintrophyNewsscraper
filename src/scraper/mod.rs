@@ -1,6 +1,7 @@
 mod bse;
 pub mod classify;
 pub mod dedup;
+pub mod ipo;
 pub mod nse;
 pub mod quality;
 pub mod rss;
@@ -88,6 +89,9 @@ pub async fn run_scraper_loop(cfg: Config, db: Database, mut shutdown: watch::Re
     };
     let mut symbol_index = SymbolIndex::default();
     let mut last_symbol_refresh: Option<Instant> = None;
+    let mut last_ipo_refresh: Option<Instant> = None;
+    let ipo_scraper = ipo::IpoScraper::new(cfg.http_timeout_secs, &cfg.user_agent).ok();
+    let ipo_interval = Duration::from_secs(6 * 3600);
     let mut cycle = 0u64;
 
     let notifier =
@@ -128,6 +132,21 @@ pub async fn run_scraper_loop(cfg: Config, db: Database, mut shutdown: watch::Re
 
                 let (inserted, important_count) = run_single_cycle(&mut nse, &mut bse, &rss, &db, &symbol_index, &cfg).await;
                 info!(cycle, inserted, important_count, elapsed_ms = started.elapsed().as_millis(), "scrape cycle finished");
+
+                // Periodic SEBI DRHP/RHP filings & IPO digest sweep (every 6h)
+                if let Some(ref ipo_s) = ipo_scraper {
+                    let due = last_ipo_refresh.map(|t| t.elapsed() >= ipo_interval).unwrap_or(true);
+                    if due {
+                        let (filings, digests) = ipo_s.fetch_sebi_filings().await;
+                        let db_ipo = db.clone();
+                        let _ = tokio::task::spawn_blocking(move || {
+                            let _ = db_ipo.upsert_ipo_filings(&filings);
+                            let _ = db_ipo.upsert_ipo_digests(&digests);
+                        })
+                        .await;
+                        last_ipo_refresh = Some(Instant::now());
+                    }
+                }
                 new_since_notify += inserted;
                 important_since_notify += important_count;
 
@@ -455,6 +474,7 @@ async fn run_single_cycle(
         total_candidates, "duplicate filtering started"
     );
     let (unique, dedup_stats) = deduplicate_batch(candidates, &existing);
+    let ipo_news_digests = ipo::extract_ipo_digests_from_articles(&unique);
     let unique_count = unique.len();
     info!(
         unique_count,
@@ -473,7 +493,11 @@ async fn run_single_cycle(
     );
     let db_for_insert = db.clone();
     let result = match tokio::task::spawn_blocking(move || {
-        db_for_insert.insert_with_progress(&unique, &progress)
+        let res = db_for_insert.insert_with_progress(&unique, &progress)?;
+        if !ipo_news_digests.is_empty() {
+            let _ = db_for_insert.upsert_ipo_digests(&ipo_news_digests);
+        }
+        Ok::<_, anyhow::Error>(res)
     })
     .await
     {

@@ -46,3 +46,47 @@ CREATE TABLE IF NOT EXISTS source_status (
     latest_published_at TEXT,
     rows_last_cycle INTEGER NOT NULL DEFAULT 0
 );
+
+-- Compact IPO intelligence tables (keeps text-heavy feeds off Supabase)
+CREATE TABLE IF NOT EXISTS ipo_digests (
+    id TEXT PRIMARY KEY,
+    digest_type TEXT NOT NULL,          -- LOCKIN_ENDS | BOOK_AT_CLOSE | ALLOTMENT | LISTING_DAY | SEBI_FILING | NEWS
+    event_date TEXT NOT NULL,           -- YYYY-MM-DD
+    title TEXT NOT NULL,
+    summary TEXT NOT NULL,
+    canonical_slug TEXT,
+    company_name TEXT,
+    board TEXT,
+    metrics_json TEXT NOT NULL DEFAULT '{}',
+    source_url TEXT,
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_ipo_digests_date ON ipo_digests(event_date DESC);
+CREATE INDEX IF NOT EXISTS idx_ipo_digests_type ON ipo_digests(digest_type, event_date DESC);
+
+CREATE TABLE IF NOT EXISTS ipo_rule_changes (
+    id TEXT PRIMARY KEY,
+    title TEXT NOT NULL,
+    stage TEXT NOT NULL,                -- PROPOSED | APPROVED | IN_FORCE
+    announced_date TEXT,
+    effective_date TEXT,
+    category TEXT NOT NULL DEFAULT 'REGULATORY',
+    summary TEXT NOT NULL,
+    source_url TEXT,
+    changes_json TEXT NOT NULL DEFAULT '[]',
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS ipo_filings (
+    id TEXT PRIMARY KEY,
+    company_name TEXT NOT NULL,
+    filing_type TEXT NOT NULL,          -- DRHP | UDRHP | ADDENDUM | CORRIGENDUM | RHP | PROSPECTUS
+    filed_date TEXT,
+    title TEXT NOT NULL,
+    url TEXT,
+    board TEXT NOT NULL DEFAULT 'MAINBOARD',
+    fetched_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_ipo_filings_date ON ipo_filings(filed_date DESC);

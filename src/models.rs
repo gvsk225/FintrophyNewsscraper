@@ -55,6 +55,50 @@ pub struct SourceStatus {
     pub rows_last_cycle: i64,
 }
 
+/// Deterministic IPO daily digest card stored in OCI SQLite.
+#[derive(Debug, Clone, Serialize)]
+pub struct IpoDigestRecord {
+    pub id: String,
+    pub digest_type: String,
+    pub event_date: String,
+    pub title: String,
+    pub summary: String,
+    pub canonical_slug: Option<String>,
+    pub company_name: Option<String>,
+    pub board: Option<String>,
+    pub metrics: serde_json::Value,
+    pub source_url: Option<String>,
+    pub created_at: String,
+}
+
+/// Tracked SEBI rule change entry stored in OCI SQLite.
+#[derive(Debug, Clone, Serialize)]
+pub struct IpoRuleRecord {
+    pub id: String,
+    pub title: String,
+    pub stage: String,
+    pub announced_date: Option<String>,
+    pub effective_date: Option<String>,
+    pub category: String,
+    pub summary: String,
+    pub source_url: Option<String>,
+    pub changes: serde_json::Value,
+    pub updated_at: String,
+}
+
+/// SEBI DRHP/UDRHP/RHP/Prospectus filing record stored in OCI SQLite.
+#[derive(Debug, Clone, Serialize)]
+pub struct IpoFilingRecord {
+    pub id: String,
+    pub company_name: String,
+    pub filing_type: String,
+    pub filed_date: Option<String>,
+    pub title: String,
+    pub url: Option<String>,
+    pub board: String,
+    pub fetched_at: String,
+}
+
 /// Candidate article produced by scrapers prior to deduplication & DB insertion.
 #[derive(Debug, Clone)]
 pub struct NewArticle {

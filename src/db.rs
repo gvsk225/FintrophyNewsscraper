@@ -4,7 +4,10 @@ use std::sync::{Arc, Mutex};
 use anyhow::{Context, Result};
 use rusqlite::{params, params_from_iter, types::Value, Connection, OptionalExtension};
 
-use crate::models::{ExistingArticleRef, NewArticle, NewsRecord, SourceStatus, SymbolRecord};
+use crate::models::{
+    ExistingArticleRef, IpoDigestRecord, IpoFilingRecord, IpoRuleRecord, NewArticle, NewsRecord,
+    SourceStatus, SymbolRecord,
+};
 
 const SCHEMA_SQL: &str = include_str!("../schema.sql");
 
@@ -577,6 +580,193 @@ impl Database {
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
 
+        Ok(rows)
+    }
+
+    pub fn upsert_ipo_digests(&self, digests: &[IpoDigestRecord]) -> Result<usize> {
+        if digests.is_empty() {
+            return Ok(0);
+        }
+        let conn = self.conn.lock().expect("sqlite mutex poisoned");
+        let mut stmt = conn.prepare(
+            "INSERT INTO ipo_digests (id, digest_type, event_date, title, summary, canonical_slug, company_name, board, metrics_json, source_url, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+             ON CONFLICT(id) DO UPDATE SET title=excluded.title, summary=excluded.summary, metrics_json=excluded.metrics_json, source_url=excluded.source_url",
+        )?;
+        let mut n = 0usize;
+        for d in digests {
+            let m_json = serde_json::to_string(&d.metrics).unwrap_or_else(|_| "{}".to_string());
+            n += stmt.execute(params![
+                d.id,
+                d.digest_type,
+                d.event_date,
+                d.title,
+                d.summary,
+                d.canonical_slug,
+                d.company_name,
+                d.board,
+                m_json,
+                d.source_url,
+                d.created_at
+            ])?;
+        }
+        Ok(n)
+    }
+
+    pub fn query_ipo_digests(&self, digest_type: Option<&str>, limit: usize) -> Result<Vec<IpoDigestRecord>> {
+        let conn = self.conn.lock().expect("sqlite mutex poisoned");
+        let sql = if digest_type.is_some() {
+            "SELECT id, digest_type, event_date, title, summary, canonical_slug, company_name, board, metrics_json, source_url, created_at
+             FROM ipo_digests WHERE UPPER(digest_type) = UPPER(?1) ORDER BY event_date DESC, created_at DESC LIMIT ?2"
+        } else {
+            "SELECT id, digest_type, event_date, title, summary, canonical_slug, company_name, board, metrics_json, source_url, created_at
+             FROM ipo_digests ORDER BY event_date DESC, created_at DESC LIMIT ?1"
+        };
+        let mut stmt = conn.prepare(sql)?;
+        let map_row = |row: &rusqlite::Row<'_>| -> rusqlite::Result<IpoDigestRecord> {
+            let m_str: String = row.get(8)?;
+            let metrics = serde_json::from_str(&m_str).unwrap_or_else(|_| serde_json::json!({}));
+            Ok(IpoDigestRecord {
+                id: row.get(0)?,
+                digest_type: row.get(1)?,
+                event_date: row.get(2)?,
+                title: row.get(3)?,
+                summary: row.get(4)?,
+                canonical_slug: row.get(5)?,
+                company_name: row.get(6)?,
+                board: row.get(7)?,
+                metrics,
+                source_url: row.get(9)?,
+                created_at: row.get(10)?,
+            })
+        };
+        let rows = if let Some(dt) = digest_type {
+            stmt.query_map(params![dt, limit as i64], map_row)?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+        } else {
+            stmt.query_map(params![limit as i64], map_row)?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        Ok(rows)
+    }
+
+    pub fn query_ipo_rules(&self, limit: usize) -> Result<Vec<IpoRuleRecord>> {
+        let conn = self.conn.lock().expect("sqlite mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT id, title, stage, announced_date, effective_date, category, summary, source_url, changes_json, updated_at
+             FROM ipo_rule_changes ORDER BY COALESCE(effective_date, announced_date) DESC LIMIT ?1",
+        )?;
+        let rows = stmt
+            .query_map(params![limit as i64], |row| {
+                let c_str: String = row.get(8)?;
+                let changes = serde_json::from_str(&c_str).unwrap_or_else(|_| serde_json::json!([]));
+                Ok(IpoRuleRecord {
+                    id: row.get(0)?,
+                    title: row.get(1)?,
+                    stage: row.get(2)?,
+                    announced_date: row.get(3)?,
+                    effective_date: row.get(4)?,
+                    category: row.get(5)?,
+                    summary: row.get(6)?,
+                    source_url: row.get(7)?,
+                    changes,
+                    updated_at: row.get(9)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    pub fn upsert_ipo_filings(&self, filings: &[IpoFilingRecord]) -> Result<usize> {
+        if filings.is_empty() {
+            return Ok(0);
+        }
+        let conn = self.conn.lock().expect("sqlite mutex poisoned");
+        let mut stmt = conn.prepare(
+            "INSERT INTO ipo_filings (id, company_name, filing_type, filed_date, title, url, board, fetched_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT(id) DO UPDATE SET title=excluded.title, url=excluded.url, fetched_at=excluded.fetched_at",
+        )?;
+        let mut n = 0usize;
+        for f in filings {
+            n += stmt.execute(params![
+                f.id,
+                f.company_name,
+                f.filing_type,
+                f.filed_date,
+                f.title,
+                f.url,
+                f.board,
+                f.fetched_at
+            ])?;
+        }
+        Ok(n)
+    }
+
+    pub fn query_ipo_filings(&self, q: Option<&str>, limit: usize) -> Result<Vec<IpoFilingRecord>> {
+        let conn = self.conn.lock().expect("sqlite mutex poisoned");
+        let map_row = |row: &rusqlite::Row<'_>| -> rusqlite::Result<IpoFilingRecord> {
+            Ok(IpoFilingRecord {
+                id: row.get(0)?,
+                company_name: row.get(1)?,
+                filing_type: row.get(2)?,
+                filed_date: row.get(3)?,
+                title: row.get(4)?,
+                url: row.get(5)?,
+                board: row.get(6)?,
+                fetched_at: row.get(7)?,
+            })
+        };
+        let rows = if let Some(query) = q.filter(|s| !s.trim().is_empty()) {
+            let pattern = format!("%{}%", query.trim().to_lowercase());
+            let mut stmt = conn.prepare(
+                "SELECT id, company_name, filing_type, filed_date, title, url, board, fetched_at
+                 FROM ipo_filings WHERE LOWER(company_name) LIKE ?1 OR LOWER(title) LIKE ?1
+                 ORDER BY filed_date DESC, fetched_at DESC LIMIT ?2",
+            )?;
+            stmt.query_map(params![pattern, limit as i64], map_row)?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+        } else {
+            let mut stmt = conn.prepare(
+                "SELECT id, company_name, filing_type, filed_date, title, url, board, fetched_at
+                 FROM ipo_filings ORDER BY filed_date DESC, fetched_at DESC LIMIT ?1",
+            )?;
+            stmt.query_map(params![limit as i64], map_row)?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        Ok(rows)
+    }
+
+    pub fn query_news_for_ipo_slug(&self, slug: &str, limit: usize) -> Result<Vec<NewsRecord>> {
+        let term = slug.replace('-', " ").trim().to_lowercase();
+        if term.len() < 2 {
+            return Ok(Vec::new());
+        }
+        let pattern = format!("%{term}%");
+        let conn = self.conn.lock().expect("sqlite mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT id, url, symbol, isin, bse_code, source, category, importance, title, summary, published_at, fetched_at
+             FROM news WHERE LOWER(title) LIKE ?1 OR LOWER(COALESCE(summary, '')) LIKE ?1
+             ORDER BY published_at DESC LIMIT ?2",
+        )?;
+        let rows = stmt
+            .query_map(params![pattern, limit as i64], |row| {
+                Ok(NewsRecord {
+                    id: row.get(0)?,
+                    url: row.get(1)?,
+                    symbol: row.get(2)?,
+                    isin: row.get(3)?,
+                    bse_code: row.get(4)?,
+                    source: row.get(5)?,
+                    category: row.get(6)?,
+                    importance: row.get(7)?,
+                    title: row.get(8)?,
+                    summary: row.get(9)?,
+                    published_at: row.get(10)?,
+                    fetched_at: row.get(11)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
     }
 }

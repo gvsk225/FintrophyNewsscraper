@@ -21,7 +21,11 @@ pub struct AppState {
 pub fn build_router(state: AppState) -> Router {
     let protected = Router::new()
         .route("/news", get(routes::get_news))
+        .route("/news/ipo/:slug", get(routes::get_ipo_slug_news))
         .route("/symbols", get(routes::get_symbols))
+        .route("/ipo/digests", get(routes::get_ipo_digests))
+        .route("/ipo/rules", get(routes::get_ipo_rules))
+        .route("/ipo/filings", get(routes::get_ipo_filings))
         .route_layer(middleware::from_fn_with_state(state.clone(), require_api_key));
 
     Router::new()

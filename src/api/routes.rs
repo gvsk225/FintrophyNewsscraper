@@ -220,3 +220,82 @@ pub async fn get_symbols(
         }
     }
 }
+
+#[derive(Debug, Deserialize)]
+pub struct IpoDigestsQuery {
+    pub digest_type: Option<String>,
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct IpoFilingsQuery {
+    pub q: Option<String>,
+    pub limit: Option<usize>,
+}
+
+/// GET /ipo/digests (Requires X-API-Key header)
+pub async fn get_ipo_digests(
+    State(state): State<AppState>,
+    Query(params): Query<IpoDigestsQuery>,
+) -> Response {
+    let limit = params.limit.unwrap_or(80).clamp(1, MAX_LIMIT);
+    let db = state.db.clone();
+    match tokio::task::spawn_blocking(move || {
+        db.query_ipo_digests(params.digest_type.as_deref(), limit)
+    })
+    .await
+    {
+        Ok(Ok(records)) => (StatusCode::OK, Json(records)).into_response(),
+        Ok(Err(err)) => {
+            error!(error = %err, "ipo digests query failed");
+            (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": "database query failed" }))).into_response()
+        }
+        Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": "internal error" }))).into_response(),
+    }
+}
+
+/// GET /ipo/rules (Requires X-API-Key header)
+pub async fn get_ipo_rules(State(state): State<AppState>) -> Response {
+    let db = state.db.clone();
+    match tokio::task::spawn_blocking(move || db.query_ipo_rules(50)).await {
+        Ok(Ok(records)) => (StatusCode::OK, Json(records)).into_response(),
+        Ok(Err(err)) => {
+            error!(error = %err, "ipo rules query failed");
+            (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": "database query failed" }))).into_response()
+        }
+        Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": "internal error" }))).into_response(),
+    }
+}
+
+/// GET /ipo/filings (Requires X-API-Key header)
+pub async fn get_ipo_filings(
+    State(state): State<AppState>,
+    Query(params): Query<IpoFilingsQuery>,
+) -> Response {
+    let limit = params.limit.unwrap_or(100).clamp(1, MAX_LIMIT);
+    let db = state.db.clone();
+    match tokio::task::spawn_blocking(move || db.query_ipo_filings(params.q.as_deref(), limit)).await {
+        Ok(Ok(records)) => (StatusCode::OK, Json(records)).into_response(),
+        Ok(Err(err)) => {
+            error!(error = %err, "ipo filings query failed");
+            (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": "database query failed" }))).into_response()
+        }
+        Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": "internal error" }))).into_response(),
+    }
+}
+
+/// GET /news/ipo/:slug (Requires X-API-Key header)
+pub async fn get_ipo_slug_news(
+    State(state): State<AppState>,
+    axum::extract::Path(slug): axum::extract::Path<String>,
+) -> Response {
+    let db = state.db.clone();
+    match tokio::task::spawn_blocking(move || db.query_news_for_ipo_slug(&slug, 50)).await {
+        Ok(Ok(records)) => (StatusCode::OK, Json(records)).into_response(),
+        Ok(Err(err)) => {
+            error!(error = %err, "ipo slug news query failed");
+            (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": "database query failed" }))).into_response()
+        }
+        Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": "internal error" }))).into_response(),
+    }
+}
