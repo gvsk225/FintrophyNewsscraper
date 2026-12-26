@@ -118,12 +118,14 @@ impl IpoScraper {
                     "ADDENDUM"
                 } else if tl.contains("corrigendum") {
                     "CORRIGENDUM"
-                } else if tl.contains("udrhp") {
+                } else if tl.contains("udrhp") || tl.contains("updated draft") {
                     "UDRHP"
-                } else if tl.contains("prospectus") {
-                    "PROSPECTUS"
+                } else if tl.contains("red herring") || tl.contains("rhp") {
+                    "RHP"
                 } else if tl.contains("drhp") {
                     "DRHP"
+                } else if tl.contains("prospectus") {
+                    "PROSPECTUS"
                 } else {
                     *default_type
                 };
