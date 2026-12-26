@@ -641,11 +641,15 @@ impl Database {
             })
         };
         let rows = if let Some(dt) = digest_type {
-            stmt.query_map(params![dt, limit as i64], map_row)?
-                .collect::<rusqlite::Result<Vec<_>>>()?
+            let out = stmt
+                .query_map(params![dt, limit as i64], map_row)?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            out
         } else {
-            stmt.query_map(params![limit as i64], map_row)?
-                .collect::<rusqlite::Result<Vec<_>>>()?
+            let out = stmt
+                .query_map(params![limit as i64], map_row)?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            out
         };
         Ok(rows)
     }
@@ -724,15 +728,19 @@ impl Database {
                  FROM ipo_filings WHERE LOWER(company_name) LIKE ?1 OR LOWER(title) LIKE ?1
                  ORDER BY filed_date DESC, fetched_at DESC LIMIT ?2",
             )?;
-            stmt.query_map(params![pattern, limit as i64], map_row)?
-                .collect::<rusqlite::Result<Vec<_>>>()?
+            let out = stmt
+                .query_map(params![pattern, limit as i64], map_row)?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            out
         } else {
             let mut stmt = conn.prepare(
                 "SELECT id, company_name, filing_type, filed_date, title, url, board, fetched_at
                  FROM ipo_filings ORDER BY filed_date DESC, fetched_at DESC LIMIT ?1",
             )?;
-            stmt.query_map(params![limit as i64], map_row)?
-                .collect::<rusqlite::Result<Vec<_>>>()?
+            let out = stmt
+                .query_map(params![limit as i64], map_row)?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            out
         };
         Ok(rows)
     }
