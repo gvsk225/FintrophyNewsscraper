@@ -81,7 +81,7 @@ fn hard_catalyst_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r"(?i)\b(q[1-4]|fy\d{2}|quarterly results?|financial results?|audited|unaudited|net profit|net loss|pat|ebitda|operating margin|revenue|topline|bottomline|eps|earnings|guidance|outlook|dividend|interim dividend|final dividend|special dividend|bonus issue|bonus shares|stock split|share split|buyback|rights issue|record date|ex[\s-]?date|amalgamation|merger|demerger|acquisition|acquires|acquired|takeover|buyout|joint venture|jv|mou|stake sale|divestment|slump sale|order win|wins order|bags order|secures order|work order|contract award|letter of award|loa|tender|capex|expansion|commissioning|commercial production|capacity addition|usfda|fda approval|dcgi|patent|sebi|rbi|nclt|ed probe|cbi|penalty|fined|show cause|tax notice|tax demand|gst notice|raid|fraud|default|insolvency|cirp|bankruptcy|debt restructuring|credit rating|crisil|icra|care ratings?|india ratings?|moody|fitch|s&p|upgrade[ds]?|downgrade[ds]?|promoter stake|promoter pledge|bulk deal|block deal|insider|qip|preferential allotment|fpo|ofs|ncd|fccb|fund ?raise|resigns?|resignation|steps? down|appoints?|appointment|auditor|whistleblower|litigation|arbitration|agm|egm|postal ballot|voting results?)\b",
+            r"(?i)\b(q[1-4]|fy\d{2}|quarterly results?|financial results?|audited|unaudited|net profit|net loss|pat|ebitda|operating margin|revenue|topline|bottomline|eps|earnings|guidance|outlook|dividend|interim dividend|final dividend|special dividend|bonus issue|bonus shares|stock split|share split|buyback|rights issue|record date|ex[\s-]?date|amalgamation|merger|demerger|acquisition|acquires|acquired|takeover|buyout|joint venture|jv|mou|stake sale|divestment|slump sale|order win|wins order|bags order|secures order|work order|contract award|letter of award|loa|tender|capex|expansion|foundation stone|blade factory|manufacturing plant|commissioning|commercial production|capacity addition|usfda|fda approval|dcgi|patent|cyber incident|data breach|sebi|rbi|nclt|ed probe|cbi|penalty|fined|show cause|tax notice|tax demand|gst notice|raid|fraud|default|insolvency|cirp|bankruptcy|debt restructuring|credit rating|crisil|icra|care ratings?|india ratings?|moody|fitch|s&p|upgrade[ds]?|downgrade[ds]?|promoter stake|promoter pledge|bulk deal|block deal|insider|qip|preferential allotment|fpo|ofs|ncd|fccb|fund ?raise|resigns?|resignation|steps? down|appoints?|appointment|auditor|whistleblower|litigation|arbitration|agm|egm|postal ballot|voting results?)\b",
         )
         .expect("valid hard catalyst regex")
     })
@@ -121,7 +121,7 @@ fn regulatory_risk_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r"(?i)\b(sebi|rbi|nclt|ed probe|cbi|penalty|fined|show cause|tax notice|tax demand|gst notice|income tax|raid|fraud|default|insolvency|cirp|bankruptcy|whistleblower|suspension|ban|debar|forensic audit)\b",
+            r"(?i)\b(cyber incident|data breach|sebi|rbi|nclt|ed probe|cbi|penalty|fined|show cause|tax notice|tax demand|gst notice|income tax|raid|fraud|default|insolvency|cirp|bankruptcy|whistleblower|suspension|ban|debar|forensic audit)\b",
         )
         .expect("valid regulatory risk regex")
     })
@@ -141,7 +141,7 @@ fn strategic_ops_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r"(?i)\b(capex|expansion|commissioning|commercial production|capacity addition|guidance|outlook|usfda|fda|dcgi|patent|drug approval|greenfield|brownfield|crisil|icra|care ratings?|india ratings?|moody|fitch|credit rating)\b",
+            r"(?i)\b(capex|expansion|foundation stone|blade factory|manufacturing plant|commissioning|commercial production|capacity addition|guidance|outlook|usfda|fda|dcgi|patent|drug approval|greenfield|brownfield|crisil|icra|care ratings?|india ratings?|moody|fitch|credit rating)\b",
         )
         .expect("valid strategic ops regex")
     })

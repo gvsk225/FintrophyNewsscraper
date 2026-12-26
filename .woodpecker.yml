@@ -47,7 +47,7 @@ steps:
         def sign(k, msg):
             return hmac.new(k, msg.encode("utf-8"), hashlib.sha256).digest()
 
-        def put_object(key):
+        def put_object(key, payload):
             parsed = urllib.parse.urlparse(endpoint)
             host = parsed.netloc
             uri = f"/{bucket}/{key.lstrip('/')}"
@@ -56,7 +56,7 @@ steps:
             now = datetime.datetime.now(datetime.timezone.utc)
             amz_date = now.strftime("%Y%m%dT%H%M%SZ")
             date_stamp = now.strftime("%Y%m%d")
-            payload_hash = hashlib.sha256(data).hexdigest()
+            payload_hash = hashlib.sha256(payload).hexdigest()
             canonical_headers = f"host:{host}\nx-amz-content-sha256:{payload_hash}\nx-amz-date:{amz_date}\n"
             signed_headers = "host;x-amz-content-sha256;x-amz-date"
             canonical_request = f"PUT\n{uri}\n\n{canonical_headers}\n{signed_headers}\n{payload_hash}"
@@ -65,15 +65,20 @@ steps:
             k_sign = sign(sign(sign(sign(("AWS4" + secret_key).encode("utf-8"), date_stamp), region), service), "aws4_request")
             sig = hmac.new(k_sign, sts.encode("utf-8"), hashlib.sha256).hexdigest()
             auth = f"AWS4-HMAC-SHA256 Credential={access_key}/{scope}, SignedHeaders={signed_headers}, Signature={sig}"
-            req = urllib.request.Request(url, data=data, method="PUT", headers={
+            req = urllib.request.Request(url, data=payload, method="PUT", headers={
                 "Host": host,
                 "x-amz-date": amz_date,
                 "x-amz-content-sha256": payload_hash,
                 "Authorization": auth,
             })
             with urllib.request.urlopen(req, timeout=60) as resp:
-                print(f"Uploaded {len(data)} bytes -> {url} (HTTP {resp.status})")
+                print(f"Uploaded {len(payload)} bytes -> {url} (HTTP {resp.status})")
 
-        put_object(f"news-scraper/{build_num}/news-scraper")
-        put_object("news-scraper/latest/news-scraper")
+        put_object(f"news-scraper/{build_num}/news-scraper", data)
+        put_object("news-scraper/latest/news-scraper", data)
+
+        with open("deploy/oci-backup.sh", "rb") as f:
+            backup_script = f.read()
+        put_object(f"news-scraper/{build_num}/oci-backup.sh", backup_script)
+        put_object("news-scraper/latest/oci-backup.sh", backup_script)
         PY

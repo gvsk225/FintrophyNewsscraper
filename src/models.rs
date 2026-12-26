@@ -43,6 +43,18 @@ pub struct SymbolRecord {
     pub updated_at: String,
 }
 
+/// Durable per-source scrape health exposed by GET /health.
+#[derive(Debug, Clone, Serialize)]
+pub struct SourceStatus {
+    pub source: String,
+    pub last_attempt_at: Option<String>,
+    pub last_success_at: Option<String>,
+    pub last_error: Option<String>,
+    pub consecutive_failures: i64,
+    pub latest_published_at: Option<String>,
+    pub rows_last_cycle: i64,
+}
+
 /// Candidate article produced by scrapers prior to deduplication & DB insertion.
 #[derive(Debug, Clone)]
 pub struct NewArticle {

@@ -1,0 +1,11 @@
+[Unit]
+Description=Run OCI Object Storage News Backup Every 2 Days at 02:00 AM IST
+
+[Timer]
+# Every 2 days at 02:00 AM IST (20:30 UTC)
+OnCalendar=*-*-1/2 20:30:00 UTC
+Persistent=true
+Unit=oci-backup.service
+
+[Install]
+WantedBy=timers.target

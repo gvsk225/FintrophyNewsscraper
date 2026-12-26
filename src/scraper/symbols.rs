@@ -89,6 +89,7 @@ pub async fn fetch_and_collate_fyers_symbols(timeout_secs: u64) -> Result<Vec<Sy
 
     let now = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
 
+    info!("fetching FYERS NSE symbol master");
     let nse_map: HashMap<String, FyersEntry> = client
         .get(FYERS_NSE_CM_URL)
         .send()
@@ -99,6 +100,7 @@ pub async fn fetch_and_collate_fyers_symbols(timeout_secs: u64) -> Result<Vec<Sy
         .await
         .context("failed to parse FYERS NSE_CM_sym_master.json")?;
 
+    info!(nse_rows = nse_map.len(), "fetching FYERS BSE symbol master");
     let bse_map: HashMap<String, FyersEntry> = client
         .get(FYERS_BSE_CM_URL)
         .send()
@@ -109,6 +111,7 @@ pub async fn fetch_and_collate_fyers_symbols(timeout_secs: u64) -> Result<Vec<Sy
         .await
         .context("failed to parse FYERS BSE_CM_sym_master.json")?;
 
+    info!(bse_rows = bse_map.len(), "received FYERS BSE symbol master");
     let collated = collate_symbols(nse_map, bse_map, &now);
     info!(
         total_collated = collated.len(),
@@ -130,7 +133,11 @@ fn collate_symbols(
             continue;
         }
         let isin = entry.isin.unwrap().trim().to_uppercase();
-        let Some(sym) = entry.ex_symbol.map(|s| s.trim().to_uppercase()).filter(|s| !s.is_empty()) else {
+        let Some(sym) = entry
+            .ex_symbol
+            .map(|s| s.trim().to_uppercase())
+            .filter(|s| !s.is_empty())
+        else {
             continue;
         };
         let company_name = entry
@@ -157,7 +164,11 @@ fn collate_symbols(
             continue;
         }
         let isin = entry.isin.unwrap().trim().to_uppercase();
-        let Some(bse_sym) = entry.ex_symbol.map(|s| s.trim().to_uppercase()).filter(|s| !s.is_empty()) else {
+        let Some(bse_sym) = entry
+            .ex_symbol
+            .map(|s| s.trim().to_uppercase())
+            .filter(|s| !s.is_empty())
+        else {
             continue;
         };
         let bse_code = parse_ex_token(&entry.ex_token);
@@ -200,6 +211,10 @@ fn collate_symbols(
 /// Fast in-memory symbol index used to enrich scraped news with ISIN and BSE Security Code.
 #[derive(Default, Clone)]
 pub struct SymbolIndex {
+    by_code: HashMap<String, String>,
+    canonical: HashMap<String, String>,
+    pub company_searches: Vec<(String, String)>,
+    names: HashMap<String, String>,
     by_symbol: HashMap<String, (String, Option<String>)>, // SYMBOL -> (ISIN, BSE_CODE)
     name_to_symbol: HashMap<String, String>,              // CLEAN_NAME -> SYMBOL
     all_symbols: HashSet<String>,
@@ -210,11 +225,18 @@ impl SymbolIndex {
         let mut idx = Self::default();
         for r in records {
             idx.all_symbols.insert(r.symbol.clone());
+            idx.canonical.insert(r.symbol.clone(), r.symbol.clone());
+            if let Some(code) = &r.bse_code {
+                idx.by_code.insert(code.clone(), r.symbol.clone());
+            }
             idx.by_symbol
                 .insert(r.symbol.clone(), (r.isin.clone(), r.bse_code.clone()));
 
             if let Some(ref bse_sym) = r.bse_symbol {
                 idx.all_symbols.insert(bse_sym.clone());
+                idx.canonical
+                    .entry(bse_sym.clone())
+                    .or_insert_with(|| r.symbol.clone());
                 idx.by_symbol
                     .entry(bse_sym.clone())
                     .or_insert_with(|| (r.isin.clone(), r.bse_code.clone()));
@@ -224,13 +246,39 @@ impl SymbolIndex {
                 .replace_all(&r.company_name, "")
                 .trim()
                 .to_uppercase();
-            if cleaned.len() >= 4 {
+            let name = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+            idx.names.insert(r.symbol.clone(), name.clone());
+            let query = if r.symbol.len() >= 5 && name.starts_with(&r.symbol) {
+                r.symbol.clone()
+            } else if name.len() >= 4 && name != r.symbol {
+                format!("\"{}\"", name.replace('"', ""))
+            } else {
+                format!("\"{} shares\"", r.symbol)
+            };
+            idx.company_searches.push((r.symbol.clone(), query));
+            if name.len() >= 4 {
                 idx.name_to_symbol
-                    .entry(cleaned)
+                    .entry(name)
                     .or_insert_with(|| r.symbol.clone());
             }
         }
+        idx.company_searches.sort_unstable();
         idx
+    }
+
+    pub fn company_name(&self, symbol: &str) -> Option<&str> {
+        self.names.get(symbol).map(String::as_str)
+    }
+
+    pub fn by_bse_code(&self, code: &str) -> Option<&str> {
+        self.by_code.get(code).map(String::as_str)
+    }
+
+    pub fn canonical_symbol<'a>(&'a self, symbol: &'a str) -> &'a str {
+        self.canonical
+            .get(symbol)
+            .map(String::as_str)
+            .unwrap_or(symbol)
     }
 
     pub fn lookup_ids(&self, symbol: &str) -> (Option<String>, Option<String>) {
@@ -297,13 +345,25 @@ mod tests {
         let mut nse = HashMap::new();
         nse.insert(
             "NSE:TCS-EQ".to_string(),
-            mk_entry("INE467B01029", "TCS", "Tata Consultancy Services Ltd", 11536, "EQ"),
+            mk_entry(
+                "INE467B01029",
+                "TCS",
+                "Tata Consultancy Services Ltd",
+                11536,
+                "EQ",
+            ),
         );
 
         let mut bse = HashMap::new();
         bse.insert(
             "BSE:TCS-A".to_string(),
-            mk_entry("INE467B01029", "TCS", "Tata Consultancy Services Ltd", 532540, "A"),
+            mk_entry(
+                "INE467B01029",
+                "TCS",
+                "Tata Consultancy Services Ltd",
+                532540,
+                "A",
+            ),
         );
         bse.insert(
             "BSE:UNIQUE-B".to_string(),

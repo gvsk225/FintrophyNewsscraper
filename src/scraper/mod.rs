@@ -1,3 +1,4 @@
+mod bse;
 pub mod classify;
 pub mod dedup;
 pub mod nse;
@@ -7,13 +8,14 @@ pub mod symbols;
 
 use std::time::{Duration, Instant};
 
+use self::bse::BseScraper;
+use chrono::{Days, FixedOffset, NaiveDate, Utc};
 use tokio::sync::watch;
 use tokio::time::interval;
-use tracing::{error, info};
+use tracing::{error, info, warn};
 
 use crate::config::Config;
-use crate::db::Database;
-use crate::models::NewArticle;
+use crate::db::{Database, SourceHealthUpdate};
 use crate::notify::{format_hourly_status, TelegramNotifier};
 use crate::scraper::dedup::deduplicate_batch;
 use crate::scraper::nse::NseScraper;
@@ -37,8 +39,10 @@ async fn load_or_refresh_symbols(
         if let Some(records) = try_refresh_symbols(cfg.http_timeout_secs).await {
             let db_clone = db.clone();
             let for_db = records.clone();
-            if let Ok(Ok(n)) = tokio::task::spawn_blocking(move || db_clone.upsert_symbols(&for_db)).await {
-                info!(upserted = n, "saved collated FYERS symbols to SQLite");
+            match tokio::task::spawn_blocking(move || db_clone.upsert_symbols(&for_db)).await {
+                Ok(Ok(n)) => info!(upserted = n, "saved collated FYERS symbols to SQLite"),
+                Ok(Err(err)) => error!(error = %err, "failed to save FYERS symbols"),
+                Err(err) => error!(error = %err, "FYERS storage task failed"),
             }
             *last_refresh = Some(Instant::now());
             return SymbolIndex::from_records(&records);
@@ -48,16 +52,18 @@ async fn load_or_refresh_symbols(
 
     let db_clone = db.clone();
     match tokio::task::spawn_blocking(move || db_clone.load_all_symbols()).await {
-        Ok(Ok(rows)) => SymbolIndex::from_records(&rows),
-        _ => SymbolIndex::default(),
+        Ok(Ok(rows)) => {
+            info!(cached = rows.len(), "loaded cached symbols");
+            SymbolIndex::from_records(&rows)
+        }
+        _ => {
+            error!("failed to load cached symbol master");
+            SymbolIndex::default()
+        }
     }
 }
 
-pub async fn run_scraper_loop(
-    cfg: Config,
-    db: Database,
-    mut shutdown: watch::Receiver<bool>,
-) {
+pub async fn run_scraper_loop(cfg: Config, db: Database, mut shutdown: watch::Receiver<bool>) {
     let mut nse = match NseScraper::new(&cfg) {
         Ok(s) => s,
         Err(err) => {
@@ -73,13 +79,24 @@ pub async fn run_scraper_loop(
         }
     };
 
+    let mut bse = match BseScraper::new(&cfg) {
+        Ok(s) => s,
+        Err(err) => {
+            error!(error = %err, "failed to initialize BSE scraper");
+            return;
+        }
+    };
     let mut symbol_index = SymbolIndex::default();
     let mut last_symbol_refresh: Option<Instant> = None;
-    let mut did_backfill = false;
+    let mut cycle = 0u64;
 
-    let notifier = TelegramNotifier::from_env_values(&cfg.telegram_bot_token, &cfg.telegram_chat_id);
+    let notifier =
+        TelegramNotifier::from_env_values(&cfg.telegram_bot_token, &cfg.telegram_chat_id);
     if notifier.is_some() {
-        info!(interval_secs = cfg.notify_interval_secs, "telegram hourly status notifications enabled");
+        info!(
+            interval_secs = cfg.notify_interval_secs,
+            "telegram hourly status notifications enabled"
+        );
     }
     let notify_interval = Duration::from_secs(cfg.notify_interval_secs);
     let mut last_notify_at: Option<Instant> = None;
@@ -89,32 +106,28 @@ pub async fn run_scraper_loop(
     let mut ticker = interval(Duration::from_secs(cfg.scrape_interval_secs));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
-    info!(interval_secs = cfg.scrape_interval_secs, "scraper loop started");
+    info!(
+        interval_secs = cfg.scrape_interval_secs,
+        history_days = cfg.history_days,
+        company_queries = cfg.company_queries,
+        nse_lookback_days = cfg.nse_lookback_days,
+        "scraper loop started"
+    );
 
     loop {
         tokio::select! {
             _ = ticker.tick() => {
+                cycle += 1;
+                let started = Instant::now();
+                info!(cycle, "scrape cycle started");
                 // Refresh FYERS NSE+BSE symbol master once every 24h (and on first boot)
                 if symbol_index.is_empty() || last_symbol_refresh.map(|t| t.elapsed() >= SYMBOL_REFRESH_INTERVAL).unwrap_or(true) {
                     symbol_index = load_or_refresh_symbols(&cfg, &db, &mut last_symbol_refresh).await;
                     info!(symbols = symbol_index.len(), "active FYERS symbol index ready");
                 }
 
-                // One-time 6-month (180-day) backfill only on a fresh/small DB (< 1,000 rows)
-                let lookback_override = if !did_backfill {
-                    did_backfill = true;
-                    let db_check = db.clone();
-                    let row_count = tokio::task::spawn_blocking(move || db_check.count_rows())
-                        .await
-                        .ok()
-                        .and_then(|r| r.ok())
-                        .unwrap_or(0);
-                    if row_count < 1000 { Some(180) } else { None }
-                } else {
-                    None
-                };
-
-                let (inserted, important_count) = run_single_cycle(&mut nse, &rss, &db, &symbol_index, lookback_override).await;
+                let (inserted, important_count) = run_single_cycle(&mut nse, &mut bse, &rss, &db, &symbol_index, &cfg).await;
+                info!(cycle, inserted, important_count, elapsed_ms = started.elapsed().as_millis(), "scrape cycle finished");
                 new_since_notify += inserted;
                 important_since_notify += important_count;
 
@@ -141,10 +154,11 @@ pub async fn run_scraper_loop(
                                 bytes,
                                 &cfg.public_health_url,
                             );
-                            tg.send_html(&msg).await;
-                            new_since_notify = 0;
-                            important_since_notify = 0;
-                            last_notify_at = Some(Instant::now());
+                            if tg.send_html(&msg).await {
+                                new_since_notify = 0;
+                                important_since_notify = 0;
+                                last_notify_at = Some(Instant::now());
+                            }
                         }
                     }
                 }
@@ -157,73 +171,313 @@ pub async fn run_scraper_loop(
     }
 }
 
+fn today_ist() -> NaiveDate {
+    Utc::now()
+        .with_timezone(&FixedOffset::east_opt(19800).unwrap())
+        .date_naive()
+}
+
+fn history_window(
+    db: &Database,
+    feed: &str,
+    days: i64,
+    width: u64,
+) -> Option<(NaiveDate, NaiveDate)> {
+    let today = today_ist();
+    let oldest = today - Days::new(days as u64);
+    let end = match db.progress(feed) {
+        Ok(Some(value)) => match value.parse::<NaiveDate>() {
+            Ok(date) => date.pred_opt()?,
+            Err(err) => {
+                error!(feed, value, error = %err, "invalid history checkpoint");
+                return None;
+            }
+        },
+        Ok(None) => today - Days::new(2),
+        Err(err) => {
+            error!(feed, error = %err, "failed to read history progress");
+            return None;
+        }
+    };
+    if end < oldest {
+        return None;
+    }
+    Some(((end - Days::new(width - 1)).max(oldest), end))
+}
+
+async fn persist_source_statuses(db: &Database, mut updates: Vec<SourceHealthUpdate>) {
+    let db_status = db.clone();
+    if let Err(err) = tokio::task::spawn_blocking(move || {
+        let latest = db_status.latest_published_by_bucket().unwrap_or_default();
+        for u in &mut updates {
+            if let Some(ts) = latest.get(&u.source) {
+                u.latest_published_at = Some(ts.clone());
+            }
+        }
+        db_status.record_source_statuses(&updates)
+    })
+    .await
+    .map_err(anyhow::Error::from)
+    .and_then(|res| res)
+    {
+        error!(error = %err, "failed to persist per-source freshness status");
+    }
+}
+
 async fn run_single_cycle(
     nse: &mut NseScraper,
+    bse: &mut BseScraper,
     rss: &RssScraper,
     db: &Database,
     symbol_index: &SymbolIndex,
-    lookback_override: Option<i64>,
+    cfg: &Config,
 ) -> (usize, usize) {
-    let mut nse_articles = match lookback_override {
-        Some(days) => {
-            info!(days = days, "running initial NSE 6-month backfill");
-            nse.fetch_with_lookback(days).await
-        }
-        None => nse.fetch_recent().await,
-    };
-
-    // Enrich NSE articles with unified ISIN + BSE Security Code
-    for art in &mut nse_articles {
-        if art.isin.is_none() {
-            if let Some(ref sym) = art.symbol {
-                let (isin, bse_code) = symbol_index.lookup_ids(sym);
-                art.isin = isin;
-                art.bse_code = bse_code;
+    let attempted_at = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+    let mut progress = Vec::new();
+    let mut historical_ranges = Vec::new();
+    let (nse_recent, mut nse_ok, mut nse_failed, mut nse_err) = nse.fetch_recent().await;
+    let mut nse_rows = nse_recent.len();
+    let mut filings = nse_recent;
+    for (feed, index, actions) in [
+        ("nse_equities", "equities", false),
+        ("nse_sme", "sme", false),
+        ("nse_actions", "equities", true),
+        ("nse_sme_actions", "sme", true),
+    ] {
+        let width = if actions { 7 } else { 2 };
+        if let Some((start, end)) = history_window(db, feed, cfg.history_days, width) {
+            info!(feed, %start, %end, "NSE history window started");
+            match nse.fetch_window(index, actions, start, end).await {
+                Ok(items) => {
+                    nse_ok += 1;
+                    nse_rows += items.len();
+                    filings.extend(items);
+                    historical_ranges.push((start, end));
+                    progress.push((feed, start.to_string()));
+                }
+                Err(err) => {
+                    nse_failed += 1;
+                    nse_err = Some(err.to_string());
+                    warn!(feed, %start, %end, error = %err, "NSE history window failed");
+                }
             }
         }
     }
+    let nse_status = SourceHealthUpdate {
+        source: "NSE".into(),
+        attempted_at: attempted_at.clone(),
+        succeeded: nse_ok > 0 && nse_failed == 0,
+        error: if nse_failed > 0 {
+            Some(format!(
+                "{nse_failed}/{} NSE windows failed: {}",
+                nse_ok + nse_failed,
+                nse_err.unwrap_or_else(|| "unknown error".into())
+            ))
+        } else if nse_ok == 0 {
+            Some("No NSE windows completed".into())
+        } else {
+            None
+        },
+        rows_last_cycle: nse_rows,
+        latest_published_at: None,
+    };
 
-    let mut candidates: Vec<(NewArticle, i32)> = nse_articles
+    let mut bse_complete_days = 0usize;
+    let mut bse_partial_days = 0usize;
+    let mut bse_failed_days = 0usize;
+    let mut bse_blocked = false;
+    let mut bse_err: Option<String> = None;
+    let mut bse_rows = 0usize;
+
+    if symbol_index.is_empty() {
+        bse_err = Some("FYERS symbol master unavailable".into());
+        warn!("BSE and company searches require the FYERS symbol master");
+    } else {
+        let today = today_ist();
+        let mut dates = vec![today, today - Days::new(1)];
+        if let Some((date, _)) = history_window(db, "bse", cfg.history_days, 1) {
+            dates.push(date);
+        }
+        for date in dates {
+            info!(%date, "BSE collection started");
+            match bse.fetch_day(date, symbol_index).await {
+                Ok(res) => {
+                    let has_articles = !res.articles.is_empty();
+                    bse_rows += res.articles.len();
+                    filings.extend(res.articles);
+                    if date < today - Days::new(1) {
+                        if has_articles {
+                            historical_ranges.push((date, date));
+                        }
+                        if res.complete {
+                            progress.push(("bse", date.to_string()));
+                        } else {
+                            warn!(
+                                %date,
+                                distinct_ids = res.distinct_ids,
+                                reported_total = ?res.reported_total,
+                                "BSE historical day incomplete; retaining rows and retrying date next cycle"
+                            );
+                        }
+                    }
+                    if res.complete {
+                        bse_complete_days += 1;
+                    } else {
+                        bse_partial_days += 1;
+                        bse_err = res.error.or(bse_err);
+                    }
+                    if res.blocked {
+                        bse_blocked = true;
+                        break;
+                    }
+                }
+                Err(err) => {
+                    bse_failed_days += 1;
+                    bse_err = Some(err.to_string());
+                    warn!(%date, error = %err, "BSE collection failed");
+                    if err.downcast_ref::<reqwest::Error>().is_some_and(|e| {
+                        matches!(
+                            e.status(),
+                            Some(
+                                reqwest::StatusCode::TOO_MANY_REQUESTS
+                                    | reqwest::StatusCode::FORBIDDEN
+                            )
+                        )
+                    }) {
+                        bse_blocked = true;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    let bse_status = SourceHealthUpdate {
+        source: "BSE".into(),
+        attempted_at: attempted_at.clone(),
+        succeeded: !bse_blocked
+            && bse_failed_days == 0
+            && bse_partial_days == 0
+            && bse_complete_days > 0,
+        error: if bse_blocked || bse_failed_days > 0 || bse_partial_days > 0 {
+            bse_err.or_else(|| Some("BSE collection incomplete".into()))
+        } else if bse_complete_days == 0 {
+            bse_err.or_else(|| Some("No BSE days completed".into()))
+        } else {
+            None
+        },
+        rows_last_cycle: bse_rows,
+        latest_published_at: None,
+    };
+    let mut mapped = 0;
+    for art in &mut filings {
+        if let Some(sym) = &art.symbol {
+            let (isin, code) = symbol_index.lookup_ids(sym);
+            art.isin = isin.or(art.isin.take());
+            art.bse_code = code.or(art.bse_code.take());
+            mapped += usize::from(art.isin.is_some());
+        }
+    }
+    info!(
+        filings = filings.len(),
+        mapped, "exchange collection complete"
+    );
+    let mut candidates: Vec<_> = filings
         .into_iter()
         .map(|art| {
-            let score = if art.importance == "important" { 100 } else { 40 };
+            let score = if art.importance == "important" {
+                100
+            } else {
+                40
+            };
             (art, score)
         })
         .collect();
-
-    let (rss_items, rss_stats) = rss.fetch_all(symbol_index).await;
-    candidates.extend(rss_items);
-
-    let total_candidates = candidates.len();
-    if total_candidates == 0 {
-        info!(
-            rss_spam = rss_stats.rejected_spam,
-            rss_low_signal = rss_stats.rejected_low_signal,
-            "scrape cycle complete: 0 candidates accepted"
-        );
-        return (0, 0);
+    let offset = db
+        .progress("company_rss")
+        .unwrap_or_else(|err| {
+            error!(error = %err, "failed to load company search position");
+            None
+        })
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    let (rss_items, rss_stats, next) = rss
+        .fetch_all(symbol_index, offset, cfg.company_queries)
+        .await;
+    if next != offset {
+        progress.push(("company_rss", next.to_string()));
     }
-
+    let rss_rows = rss_items.len();
+    let rss_status = SourceHealthUpdate {
+        source: "RSS".into(),
+        attempted_at,
+        succeeded: rss_stats.feeds_total > 0 && rss_stats.failed * 2 < rss_stats.feeds_total,
+        error: if rss_stats.failed > 0 {
+            Some(format!(
+                "{}/{} RSS feeds failed",
+                rss_stats.failed, rss_stats.feeds_total
+            ))
+        } else if rss_stats.feeds_total == 0 {
+            Some("No RSS feeds attempted".into())
+        } else {
+            None
+        },
+        rows_last_cycle: rss_rows,
+        latest_published_at: None,
+    };
+    let source_updates = vec![nse_status, bse_status, rss_status];
+    candidates.extend(rss_items);
+    let total_candidates = candidates.len();
+    info!(
+        total_candidates,
+        "loading recent articles for duplicate filtering"
+    );
     let db_for_dedup = db.clone();
-    let existing = match tokio::task::spawn_blocking(move || db_for_dedup.recent_for_dedup(DEDUP_LOOKBACK_DAYS)).await {
+    let existing = match tokio::task::spawn_blocking(move || {
+        db_for_dedup.recent_for_dedup(DEDUP_LOOKBACK_DAYS, &historical_ranges)
+    })
+    .await
+    {
         Ok(Ok(rows)) => rows,
         Ok(Err(err)) => {
             error!(error = %err, "failed to load recent rows for deduplication");
-            Vec::new()
+            persist_source_statuses(db, source_updates).await;
+            return (0, 0);
         }
         Err(err) => {
             error!(error = %err, "blocking task panic loading recent rows");
-            Vec::new()
+            persist_source_statuses(db, source_updates).await;
+            return (0, 0);
         }
     };
 
+    info!(
+        existing = existing.len(),
+        total_candidates, "duplicate filtering started"
+    );
     let (unique, dedup_stats) = deduplicate_batch(candidates, &existing);
     let unique_count = unique.len();
-    let important_count = unique.iter().filter(|a| a.importance == "important").count();
+    info!(
+        unique_count,
+        dropped = dedup_stats.total_dropped(),
+        "writing SQLite batch"
+    );
 
+    let mut sources = std::collections::BTreeMap::new();
+    for item in &unique {
+        *sources.entry(item.source.clone()).or_insert(0usize) += 1;
+    }
+    info!(
+        ?sources,
+        ?progress,
+        "batch by source and pending checkpoints"
+    );
     let db_for_insert = db.clone();
-    match tokio::task::spawn_blocking(move || db_for_insert.insert_batch(&unique)).await {
-        Ok(Ok(inserted)) => {
+    let result = match tokio::task::spawn_blocking(move || {
+        db_for_insert.insert_with_progress(&unique, &progress)
+    })
+    .await
+    {
+        Ok(Ok((inserted, important_count))) => {
             info!(
                 candidates = total_candidates,
                 rss_spam = rss_stats.rejected_spam,
@@ -238,10 +492,13 @@ async fn run_single_cycle(
                 dedup_market_wrap = dedup_stats.market_wrap_dups,
                 dedup_cross_bucket = dedup_stats.cross_bucket_dups,
                 after_dedup = unique_count,
-                inserted = inserted,
+                inserted,
+                important_count,
+                existing_urls = unique_count - inserted,
+                rss_failed = rss_stats.failed,
                 "scrape cycle complete"
             );
-            (inserted, if inserted > 0 { important_count.min(inserted) } else { 0 })
+            (inserted, important_count)
         }
         Ok(Err(err)) => {
             error!(error = %err, "failed to insert scraped articles");
@@ -251,5 +508,7 @@ async fn run_single_cycle(
             error!(error = %err, "blocking task panic inserting articles");
             (0, 0)
         }
-    }
+    };
+    persist_source_statuses(db, source_updates).await;
+    result
 }

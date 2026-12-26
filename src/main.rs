@@ -25,7 +25,8 @@ async fn main() -> Result<()> {
 
     tracing_subscriber::fmt()
         .with_env_filter(filter)
-        .with_target(false)
+        .with_target(true)
+        .with_ansi(false)
         .init();
 
     let cfg = Config::from_env();

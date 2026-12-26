@@ -8,6 +8,8 @@ pub struct Config {
     pub scrape_interval_secs: u64,
     pub nse_base_url: String,
     pub nse_lookback_days: i64,
+    pub history_days: i64,
+    pub company_queries: usize,
     pub nse_cookie_ttl_secs: u64,
     pub nse_rate_limit_ms: u64,
     pub http_timeout_secs: u64,
@@ -99,6 +101,16 @@ impl Config {
             scrape_interval_secs,
             nse_base_url,
             nse_lookback_days,
+            history_days: env::var("NEWS_HISTORY_DAYS")
+                .ok()
+                .and_then(|v| v.parse::<i64>().ok())
+                .unwrap_or(90)
+                .clamp(0, 180),
+            company_queries: env::var("NEWS_COMPANY_QUERIES")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(12)
+                .min(30),
             nse_cookie_ttl_secs,
             nse_rate_limit_ms,
             http_timeout_secs,

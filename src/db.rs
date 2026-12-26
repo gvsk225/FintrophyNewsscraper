@@ -2,9 +2,9 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
-use rusqlite::{params, params_from_iter, types::Value, Connection};
+use rusqlite::{params, params_from_iter, types::Value, Connection, OptionalExtension};
 
-use crate::models::{ExistingArticleRef, NewArticle, NewsRecord, SymbolRecord};
+use crate::models::{ExistingArticleRef, NewArticle, NewsRecord, SourceStatus, SymbolRecord};
 
 const SCHEMA_SQL: &str = include_str!("../schema.sql");
 
@@ -14,9 +14,20 @@ pub struct Database {
     db_path: String,
 }
 
+#[derive(Debug, Clone)]
+pub struct SourceHealthUpdate {
+    pub source: String,
+    pub attempted_at: String,
+    pub succeeded: bool,
+    pub error: Option<String>,
+    pub rows_last_cycle: usize,
+    pub latest_published_at: Option<String>,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct NewsFilter<'a> {
     pub symbol: Option<&'a str>,
+    pub symbols: Option<&'a str>,
     pub isin: Option<&'a str>,
     pub bse_code: Option<&'a str>,
     pub source: Option<&'a str>,
@@ -237,16 +248,27 @@ impl Database {
         Ok(rows)
     }
 
-    pub fn recent_for_dedup(&self, days: i64) -> Result<Vec<ExistingArticleRef>> {
+    pub fn recent_for_dedup(
+        &self,
+        days: i64,
+        ranges: &[(chrono::NaiveDate, chrono::NaiveDate)],
+    ) -> Result<Vec<ExistingArticleRef>> {
         let conn = self.conn.lock().expect("sqlite mutex poisoned");
-        let window = format!("-{days} days");
-        let mut stmt = conn.prepare(
+        let mut sql = String::from(
             "SELECT url, symbol, isin, category, title, summary, source, published_at
              FROM news
-             WHERE published_at >= strftime('%Y-%m-%dT%H:%M:%SZ', 'now', ?1)",
-        )?;
+             WHERE published_at >= strftime('%Y-%m-%dT%H:%M:%SZ', 'now', ?)",
+        );
+        let mut values = vec![format!("-{days} days")];
+        // Include the surrounding dates for historical filings without loading the full archive.
+        for &(start, end) in ranges {
+            sql.push_str(" OR (published_at >= ? AND published_at < ?)");
+            values.push((start - chrono::Duration::days(2)).to_string());
+            values.push((end + chrono::Duration::days(2)).to_string());
+        }
+        let mut stmt = conn.prepare(&sql)?;
         let rows = stmt
-            .query_map(params![window], |row| {
+            .query_map(params_from_iter(values), |row| {
                 Ok(ExistingArticleRef {
                     url: row.get(0)?,
                     symbol: row.get(1)?,
@@ -262,14 +284,33 @@ impl Database {
         Ok(rows)
     }
 
+    pub fn progress(&self, feed: &str) -> Result<Option<String>> {
+        let conn = self.conn.lock().expect("sqlite mutex poisoned");
+        Ok(conn.query_row(
+            "SELECT cursor FROM scrape_progress WHERE feed = ?1",
+            [feed],
+            |row| row.get(0),
+        ).optional()?)
+    }
+
+    #[cfg(test)]
     pub fn insert_batch(&self, articles: &[NewArticle]) -> Result<usize> {
-        if articles.is_empty() {
-            return Ok(0);
+        self.insert_with_progress(articles, &[]).map(|(count, _)| count)
+    }
+
+    pub fn insert_with_progress(
+        &self,
+        articles: &[NewArticle],
+        progress: &[(&str, String)],
+    ) -> Result<(usize, usize)> {
+        if articles.is_empty() && progress.is_empty() {
+            return Ok((0, 0));
         }
 
         let mut conn = self.conn.lock().expect("sqlite mutex poisoned");
         let tx = conn.transaction()?;
         let mut inserted = 0usize;
+        let mut important = 0usize;
 
         {
             let mut stmt = tx.prepare_cached(
@@ -280,6 +321,13 @@ impl Database {
             )?;
 
             for art in articles {
+                // Store only headline + URL in SQLite when summary duplicates title (reduces DB size)
+                let stored_summary = art
+                    .summary
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case(art.title.trim()));
+
                 let changed = stmt.execute(params![
                     art.url,
                     art.symbol,
@@ -289,16 +337,128 @@ impl Database {
                     art.category,
                     art.importance,
                     art.title,
-                    art.summary,
+                    stored_summary,
                     art.published_at,
                     art.fetched_at,
                 ])?;
                 inserted += changed;
+                if art.importance == "important" {
+                    important += changed;
+                }
+                tracing::debug!(
+                    source = %art.source, symbol = ?art.symbol, published = %art.published_at,
+                    category = %art.category, importance = %art.importance, inserted = changed > 0,
+                    title = %art.title, "article storage result"
+                );
             }
         }
 
+        for (feed, cursor) in progress {
+            tx.execute(
+                "INSERT INTO scrape_progress (feed, cursor) VALUES (?1, ?2)
+                 ON CONFLICT(feed) DO UPDATE SET cursor = excluded.cursor",
+                params![feed, cursor],
+            )?;
+        }
         tx.commit()?;
-        Ok(inserted)
+        Ok((inserted, important))
+    }
+
+    pub fn latest_published_at(&self) -> Result<Option<String>> {
+        let conn = self.conn.lock().expect("sqlite mutex poisoned");
+        Ok(conn
+            .query_row("SELECT MAX(published_at) FROM news", [], |row| row.get(0))
+            .optional()?
+            .flatten())
+    }
+
+    pub fn latest_published_by_bucket(&self) -> Result<std::collections::HashMap<String, String>> {
+        let conn = self.conn.lock().expect("sqlite mutex poisoned");
+        let mut out = std::collections::HashMap::new();
+        for (bucket, cond) in [
+            ("NSE", "source LIKE 'NSE%'"),
+            ("BSE", "source = 'BSE'"),
+            ("RSS", "source NOT LIKE 'NSE%' AND source <> 'BSE'"),
+        ] {
+            let sql = format!("SELECT MAX(published_at) FROM news WHERE {cond}");
+            if let Some(ts) = conn
+                .query_row(&sql, [], |r| r.get::<_, Option<String>>(0))
+                .optional()?
+                .flatten()
+            {
+                out.insert(bucket.to_string(), ts);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn record_source_statuses(&self, updates: &[SourceHealthUpdate]) -> Result<()> {
+        if updates.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.conn.lock().expect("sqlite mutex poisoned");
+        let tx = conn.transaction()?;
+        {
+            let mut stmt = tx.prepare_cached(
+                "INSERT INTO source_status (
+                    source, last_attempt_at, last_success_at, last_error,
+                    consecutive_failures, latest_published_at, rows_last_cycle
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 ON CONFLICT(source) DO UPDATE SET
+                    last_attempt_at = excluded.last_attempt_at,
+                    last_success_at = CASE WHEN ?8 = 1 THEN excluded.last_attempt_at ELSE source_status.last_success_at END,
+                    last_error = excluded.last_error,
+                    consecutive_failures = CASE WHEN ?8 = 1 THEN 0 ELSE source_status.consecutive_failures + 1 END,
+                    latest_published_at = CASE
+                        WHEN excluded.latest_published_at IS NOT NULL
+                             AND (source_status.latest_published_at IS NULL OR excluded.latest_published_at > source_status.latest_published_at)
+                        THEN excluded.latest_published_at
+                        ELSE source_status.latest_published_at
+                    END,
+                    rows_last_cycle = excluded.rows_last_cycle",
+            )?;
+            for u in updates {
+                let ok_flag: i64 = if u.succeeded { 1 } else { 0 };
+                let initial_success = u.succeeded.then_some(u.attempted_at.as_str());
+                let initial_failures: i64 = if u.succeeded { 0 } else { 1 };
+                stmt.execute(params![
+                    u.source,
+                    u.attempted_at,
+                    initial_success,
+                    u.error.as_deref(),
+                    initial_failures,
+                    u.latest_published_at.as_deref(),
+                    u.rows_last_cycle as i64,
+                    ok_flag,
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn load_source_statuses(&self) -> Result<Vec<SourceStatus>> {
+        let conn = self.conn.lock().expect("sqlite mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT source, last_attempt_at, last_success_at, last_error,
+                    consecutive_failures, latest_published_at, rows_last_cycle
+             FROM source_status
+             ORDER BY source ASC",
+        )?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok(SourceStatus {
+                    source: row.get(0)?,
+                    last_attempt_at: row.get(1)?,
+                    last_success_at: row.get(2)?,
+                    last_error: row.get(3)?,
+                    consecutive_failures: row.get(4)?,
+                    latest_published_at: row.get(5)?,
+                    rows_last_cycle: row.get(6)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
     }
 
     pub fn query_news(&self, filter: &NewsFilter<'_>) -> Result<Vec<NewsRecord>> {
@@ -314,6 +474,17 @@ impl Database {
         if let Some(sym) = filter.symbol.map(str::trim).filter(|s| !s.is_empty()) {
             sql.push_str(" AND symbol = ?");
             values.push(Value::Text(sym.to_uppercase()));
+        }
+
+        if let Some(list) = filter.symbols {
+            let symbols: Vec<_> = list.split(',').map(str::trim)
+                .filter(|s| !s.is_empty()).map(str::to_uppercase).collect();
+            if symbols.is_empty() {
+                return Ok(Vec::new());
+            }
+            let placeholders = vec!["?"; symbols.len()].join(",");
+            sql.push_str(&format!(" AND symbol IN ({placeholders})"));
+            values.extend(symbols.into_iter().map(Value::Text));
         }
 
         if let Some(isin) = filter.isin.map(str::trim).filter(|s| !s.is_empty()) {
@@ -373,14 +544,14 @@ impl Database {
         };
 
         let order_clause = match filter.sort.map(|s| s.to_ascii_lowercase()).as_deref() {
-            Some("oldest") => "ORDER BY published_at ASC".to_string(),
+            Some("oldest") => "ORDER BY published_at ASC, id ASC".to_string(),
             Some("importance") => format!(
-                "ORDER BY CASE LOWER(importance) WHEN 'important' THEN 0 ELSE 1 END ASC, published_at {dir}"
+                "ORDER BY CASE LOWER(importance) WHEN 'important' THEN 0 ELSE 1 END ASC, published_at {dir}, id {dir}"
             ),
             Some("category") => format!(
-                "ORDER BY LOWER(category) ASC, published_at {dir}"
+                "ORDER BY LOWER(category) ASC, published_at {dir}, id {dir}"
             ),
-            _ => format!("ORDER BY published_at {dir}"),
+            _ => format!("ORDER BY published_at {dir}, id {dir}"),
         };
 
         sql.push_str(&format!(" {order_clause} LIMIT ?"));
@@ -451,6 +622,14 @@ mod tests {
             sample_article("https://example.com/2", None, None, "normal", "2026-12-23T11:00:00Z"),
         ];
         assert_eq!(db.insert_batch(&batch).unwrap(), 2);
+        let filtered = db.query_news(&NewsFilter {
+            symbols: Some("infy,TCS"),
+            limit: 1,
+            ..Default::default()
+        }).unwrap();
+        assert_eq!(filtered[0].symbol.as_deref(), Some("TCS"));
+        assert_eq!(db.insert_with_progress(&batch, &[("bse", "2026-11-25".into())]).unwrap(), (0, 0));
+        assert_eq!(db.progress("bse").unwrap().as_deref(), Some("2026-11-25"));
 
         let imp = db
             .query_news(&NewsFilter {
@@ -461,5 +640,31 @@ mod tests {
             .unwrap();
         assert_eq!(imp.len(), 1);
         assert_eq!(imp[0].isin.as_deref(), Some("INE467B01029"));
+
+        db.record_source_statuses(&[
+            SourceHealthUpdate {
+                source: "BSE".into(),
+                attempted_at: "2026-12-26T10:00:00Z".into(),
+                succeeded: true,
+                error: None,
+                rows_last_cycle: 10,
+                latest_published_at: Some("2026-12-26T09:00:00Z".into()),
+            },
+            SourceHealthUpdate {
+                source: "BSE".into(),
+                attempted_at: "2026-12-26T10:15:00Z".into(),
+                succeeded: false,
+                error: Some("HTTP 403".into()),
+                rows_last_cycle: 0,
+                latest_published_at: None,
+            },
+        ])
+        .unwrap();
+        let statuses = db.load_source_statuses().unwrap();
+        assert_eq!(statuses.len(), 1);
+        assert_eq!(statuses[0].last_success_at.as_deref(), Some("2026-12-26T10:00:00Z"));
+        assert_eq!(statuses[0].consecutive_failures, 1);
+        assert_eq!(statuses[0].last_error.as_deref(), Some("HTTP 403"));
+        assert_eq!(statuses[0].latest_published_at.as_deref(), Some("2026-12-26T09:00:00Z"));
     }
 }

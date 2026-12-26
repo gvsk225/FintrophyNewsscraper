@@ -30,7 +30,9 @@ impl TelegramNotifier {
         })
     }
 
-    pub async fn send_html(&self, message: &str) {
+    /// Sends an HTML message and returns true only on HTTP 2xx success.
+    /// Never logs the bot token URL on request failure.
+    pub async fn send_html(&self, message: &str) -> bool {
         let url = format!("https://api.telegram.org/bot{}/sendMessage", self.bot_token);
         let payload = json!({
             "chat_id": self.chat_id,
@@ -42,12 +44,15 @@ impl TelegramNotifier {
         match self.client.post(&url).json(&payload).send().await {
             Ok(resp) if resp.status().is_success() => {
                 debug!("telegram status notification sent");
+                true
             }
             Ok(resp) => {
                 warn!(status = %resp.status(), "telegram sendMessage returned non-200");
+                false
             }
             Err(err) => {
-                warn!(error = %err, "telegram sendMessage request failed");
+                warn!(is_timeout = err.is_timeout(), is_connect = err.is_connect(), "telegram sendMessage request failed");
+                false
             }
         }
     }

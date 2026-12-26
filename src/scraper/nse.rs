@@ -20,12 +20,10 @@ const WARMUP_PATHS: &[&str] = &[
 
 const ANNOUNCEMENTS_FALLBACK_URL: &str =
     "https://www.nseindia.com/companies-listing/corporate-filings/announcements";
-const ANNOUNCEMENTS_REFERER_PATH: &str =
-    "/companies-listing/corporate-filings/announcements";
+const ANNOUNCEMENTS_REFERER_PATH: &str = "/companies-listing/corporate-filings/announcements";
 const ACTIONS_FALLBACK_URL: &str =
     "https://www.nseindia.com/companies-listing/corporate-filings-actions";
-const ACTIONS_REFERER_PATH: &str =
-    "/companies-listing/corporate-filings-actions";
+const ACTIONS_REFERER_PATH: &str = "/companies-listing/corporate-filings-actions";
 
 #[derive(Debug, Deserialize)]
 struct RawAnnouncement {
@@ -37,6 +35,9 @@ struct RawAnnouncement {
     #[serde(rename = "attchmntFile")]
     attchmnt_file: Option<String>,
     sort_date: Option<String>,
+    an_dt: Option<String>,
+    sm_isin: Option<String>,
+    seq_id: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -68,10 +69,7 @@ impl NseScraper {
             ACCEPT,
             HeaderValue::from_static("application/json,text/html;q=0.9,*/*;q=0.8"),
         );
-        headers.insert(
-            ACCEPT_LANGUAGE,
-            HeaderValue::from_static("en-US,en;q=0.9"),
-        );
+        headers.insert(ACCEPT_LANGUAGE, HeaderValue::from_static("en-US,en;q=0.9"));
 
         let client = Client::builder()
             .user_agent(&cfg.user_agent)
@@ -152,6 +150,7 @@ impl NseScraper {
             self.ensure_session().await;
             self.pace().await;
 
+            let started = Instant::now();
             let resp = self
                 .client
                 .get(&url)
@@ -169,6 +168,7 @@ impl NseScraper {
                 .map(|ct| ct.to_ascii_lowercase().starts_with("application/json"))
                 .unwrap_or(false);
 
+            info!(path, ?query, %status, is_json, elapsed_ms = started.elapsed().as_millis(), "NSE response");
             if status == StatusCode::OK && is_json {
                 let parsed: T = resp
                     .json()
@@ -192,90 +192,99 @@ impl NseScraper {
         bail!("NSE fetch exhausted retries for {path}")
     }
 
-    /// Fetches corporate announcements + corporate actions over the configured lookback window.
-    pub async fn fetch_recent(&mut self) -> Vec<NewArticle> {
-        self.fetch_with_lookback(self.lookback_days).await
-    }
-
-    /// Fetches corporate announcements + corporate actions for a specific lookback window (e.g., 180 days backfill).
-    pub async fn fetch_with_lookback(&mut self, lookback_days: i64) -> Vec<NewArticle> {
-        let ist = FixedOffset::east_opt(5 * 3600 + 30 * 60).expect("valid IST offset");
-        let now_ist = Utc::now().with_timezone(&ist);
-        let start_ist = now_ist - chrono::Duration::days(lookback_days);
-        let from_str = start_ist.format("%d-%m-%Y").to_string();
-        let to_str = now_ist.format("%d-%m-%Y").to_string();
-        let fetched_at = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
-
+    pub async fn fetch_recent(&mut self) -> (Vec<NewArticle>, usize, usize, Option<String>) {
+        let today = super::today_ist();
+        let start = today - chrono::Duration::days(self.lookback_days.min(7));
         let mut articles = Vec::new();
-
-        // 1. Corporate Announcements (equities + sme)
+        let mut ok_windows = 0usize;
+        let mut failed_windows = 0usize;
+        let mut last_error: Option<String> = None;
         for index in ["equities", "sme"] {
-            match self
-                .get_json::<Vec<RawAnnouncement>>(
-                    "/api/corporate-announcements",
-                    ANNOUNCEMENTS_REFERER_PATH,
-                    &[("index", index), ("from_date", &from_str), ("to_date", &to_str)],
-                )
-                .await
-            {
-                Ok(items) => {
-                    let parsed = parse_announcements(items, &fetched_at);
-                    info!(index = index, count = parsed.len(), lookback_days = lookback_days, "nse announcements fetched");
-                    articles.extend(parsed);
-                }
-                Err(err) => {
-                    if index == "equities" {
-                        warn!(error = %err, "nse equities announcements fetch failed");
-                    } else {
-                        debug!(error = %err, "nse sme announcements fetch failed");
+            for actions in [false, true] {
+                match self.fetch_window(index, actions, start, today).await {
+                    Ok(items) => {
+                        ok_windows += 1;
+                        articles.extend(items);
+                    }
+                    Err(err) => {
+                        failed_windows += 1;
+                        last_error = Some(err.to_string());
+                        warn!(index, actions, error = %err, "NSE recent fetch failed");
                     }
                 }
             }
         }
+        (articles, ok_windows, failed_windows, last_error)
+    }
 
-        // 2. Corporate Actions (dividends, splits, bonus, rights, AGM/EGM)
-        for index in ["equities", "sme"] {
-            match self
-                .get_json::<Vec<RawCorporateAction>>(
+    pub async fn fetch_window(
+        &mut self,
+        index: &str,
+        actions: bool,
+        start: NaiveDate,
+        end: NaiveDate,
+    ) -> Result<Vec<NewArticle>> {
+        let from = start.format("%d-%m-%Y").to_string();
+        let to = end.format("%d-%m-%Y").to_string();
+        let query = [("index", index), ("from_date", &from), ("to_date", &to)];
+        let fetched_at = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+        let (raw, articles) = if actions {
+            let rows: Vec<RawCorporateAction> = self
+                .get_json(
                     "/api/corporates-corporateActions",
                     ACTIONS_REFERER_PATH,
-                    &[("index", index), ("from_date", &from_str), ("to_date", &to_str)],
+                    &query,
                 )
-                .await
-            {
-                Ok(items) => {
-                    let parsed = parse_corporate_actions(items, &fetched_at);
-                    info!(index = index, count = parsed.len(), lookback_days = lookback_days, "nse corporate actions fetched");
-                    articles.extend(parsed);
-                }
-                Err(err) => {
-                    debug!(index = index, error = %err, "nse corporate actions fetch failed");
-                }
-            }
-        }
-
-        articles
+                .await?;
+            (rows.len(), parse_corporate_actions(rows, &fetched_at))
+        } else {
+            let rows: Vec<RawAnnouncement> = self
+                .get_json(
+                    "/api/corporate-announcements",
+                    ANNOUNCEMENTS_REFERER_PATH,
+                    &query,
+                )
+                .await?;
+            (rows.len(), parse_announcements(rows, &fetched_at))
+        };
+        info!(index, actions, %start, %end, raw, accepted = articles.len(),
+            skipped = raw - articles.len(), "NSE filings parsed");
+        Ok(articles)
     }
 }
 
-fn parse_nse_timestamp_utc(raw: Option<&str>) -> String {
+pub(super) fn parse_nse_timestamp_utc(raw: Option<&str>) -> String {
     let ist = FixedOffset::east_opt(5 * 3600 + 30 * 60).expect("valid IST offset");
     if let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) {
-        for fmt in ["%Y-%m-%d %H:%M:%S", "%d-%b-%Y %H:%M:%S"] {
+        for fmt in [
+            "%Y-%m-%dT%H:%M:%S%.f",
+            "%Y-%m-%d %H:%M:%S",
+            "%d-%b-%Y %H:%M:%S",
+        ] {
             if let Ok(naive) = NaiveDateTime::parse_from_str(s, fmt) {
                 if let Some(dt_ist) = ist.from_local_datetime(&naive).single() {
-                    return dt_ist.with_timezone(&Utc).format("%Y-%m-%dT%H:%M:%SZ").to_string();
+                    return dt_ist
+                        .with_timezone(&Utc)
+                        .format("%Y-%m-%dT%H:%M:%SZ")
+                        .to_string();
                 }
             }
         }
         if let Ok(d) = NaiveDate::parse_from_str(s, "%d-%b-%Y") {
             if let Some(naive) = d.and_hms_opt(9, 0, 0) {
                 if let Some(dt_ist) = ist.from_local_datetime(&naive).single() {
-                    return dt_ist.with_timezone(&Utc).format("%Y-%m-%dT%H:%M:%SZ").to_string();
+                    return dt_ist
+                        .with_timezone(&Utc)
+                        .format("%Y-%m-%dT%H:%M:%SZ")
+                        .to_string();
                 }
             }
         }
     }
+    warn!(
+        ?raw,
+        "missing or invalid exchange timestamp, using fetch time"
+    );
     Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string()
 }
 
@@ -295,34 +304,58 @@ fn parse_announcements(raw_data: Vec<RawAnnouncement>, fetched_at: &str) -> Vec<
         .trim()
         .to_string();
 
-        let att_text = html_escape::decode_html_entities(
-            item.attchmnt_text.as_deref().unwrap_or(&desc),
-        )
-        .trim()
-        .to_string();
+        let att_text =
+            html_escape::decode_html_entities(item.attchmnt_text.as_deref().unwrap_or(&desc))
+                .trim()
+                .to_string();
 
-        let company_name = html_escape::decode_html_entities(
-            item.sm_name.as_deref().unwrap_or(&symbol),
-        )
-        .trim()
-        .to_string();
+        let company_name =
+            html_escape::decode_html_entities(item.sm_name.as_deref().unwrap_or(&symbol))
+                .trim()
+                .to_string();
 
-        let title = format!("{company_name}: {desc}");
-        let summary_src = if att_text.is_empty() { &title } else { &att_text };
+        let generic = matches!(
+            desc.to_ascii_lowercase().as_str(),
+            "general updates" | "updates"
+        );
+        let title = if generic && !att_text.is_empty() {
+            format!("{company_name}: {}", truncate_chars(&att_text, 180))
+        } else {
+            format!("{company_name}: {desc}")
+        };
+        let summary_src = if att_text.is_empty() {
+            &title
+        } else {
+            &att_text
+        };
         let summary = Some(truncate_chars(summary_src, 500));
 
         let url = match item.attchmnt_file.as_deref().map(str::trim) {
             Some(u) if u.starts_with("http") => u.to_string(),
-            _ => ANNOUNCEMENTS_FALLBACK_URL.to_string(),
+            _ => {
+                let id = item
+                    .seq_id
+                    .as_ref()
+                    .map(|id| id.to_string())
+                    .unwrap_or_else(|| {
+                        format!("{}-{}", item.sort_date.as_deref().unwrap_or_default(), desc)
+                    });
+                let mut link = reqwest::Url::parse(ANNOUNCEMENTS_FALLBACK_URL).unwrap();
+                link.query_pairs_mut()
+                    .append_pair("symbol", &symbol)
+                    .append_pair("filing", &id);
+                link.to_string()
+            }
         };
 
-        let published_at = parse_nse_timestamp_utc(item.sort_date.as_deref());
+        let published_at =
+            parse_nse_timestamp_utc(item.sort_date.as_deref().or(item.an_dt.as_deref()));
         let (category, importance) = classify(&format!("{desc} {att_text}"), "NSE", "announcement");
 
         out.push(NewArticle {
             url,
             symbol: Some(symbol),
-            isin: None,
+            isin: item.sm_isin.filter(|s| !s.is_empty()),
             bse_code: None,
             source: "NSE".to_string(),
             category: category.to_string(),
@@ -350,9 +383,11 @@ fn parse_corporate_actions(raw_data: Vec<RawCorporateAction>, fetched_at: &str) 
         let company = html_escape::decode_html_entities(item.comp.as_deref().unwrap_or(&symbol))
             .trim()
             .to_string();
-        let subject = html_escape::decode_html_entities(item.subject.as_deref().unwrap_or("Corporate Action"))
-            .trim()
-            .to_string();
+        let subject = html_escape::decode_html_entities(
+            item.subject.as_deref().unwrap_or("Corporate Action"),
+        )
+        .trim()
+        .to_string();
         let ex_date = item.ex_date.as_deref().unwrap_or("").trim();
         let rec_date = item.rec_date.as_deref().unwrap_or("").trim();
         let series = item.series.as_deref().unwrap_or("EQ").trim();
@@ -373,7 +408,11 @@ fn parse_corporate_actions(raw_data: Vec<RawCorporateAction>, fetched_at: &str) 
             .take(24)
             .collect();
         let url = format!("{ACTIONS_FALLBACK_URL}#{symbol}-{ex_date}-{slug_subject}");
-        let published_at = parse_nse_timestamp_utc(if ex_date.is_empty() { None } else { Some(ex_date) });
+        let published_at = parse_nse_timestamp_utc(if ex_date.is_empty() {
+            None
+        } else {
+            Some(ex_date)
+        });
         let (category, importance) = classify(&subject, "NSE Corporate Action", "corporate_action");
 
         out.push(NewArticle {

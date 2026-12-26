@@ -38,7 +38,7 @@ fn earnings_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r"(?i)\b(financial results|quarterly results|audited results|unaudited results|net profit|ebitda|pat|q[1-4]|quarterly financial|interim financial)\b",
+            r"(?i)\b(earnings conference call|earnings call|financial results|quarterly results|audited results|unaudited results|net profit|ebitda|pat|q[1-4]|quarterly financial|interim financial)\b",
         )
         .expect("valid earnings regex")
     })
@@ -48,7 +48,7 @@ fn regulatory_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r"(?i)\b(sebi|rbi|nclt|tax notice|penalty|enforcement|show cause|investigation|fraud|insolvency|default|regulatory action)\b",
+            r"(?i)\b(sebi|rbi|nclt|tax notice|cyber incident|data breach|penalty|enforcement|show cause|investigation|fraud|insolvency|default|regulatory action)\b",
         )
         .expect("valid regulatory regex")
     })

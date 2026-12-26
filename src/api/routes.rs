@@ -9,7 +9,7 @@ use tracing::error;
 
 use crate::api::AppState;
 use crate::db::NewsFilter;
-use crate::models::CompactNewsRecord;
+use crate::models::{CompactNewsRecord, SourceStatus};
 
 const DEFAULT_LIMIT: usize = 50;
 const MAX_LIMIT: usize = 200;
@@ -22,11 +22,14 @@ pub struct HealthResponse {
     pub db_size_bytes: u64,
     pub db_size_mb: f64,
     pub symbols_count: i64,
+    pub latest_published_at: Option<String>,
+    pub sources: Vec<SourceStatus>,
 }
 
 #[derive(Debug, Deserialize)]
 pub struct NewsQuery {
     pub symbol: Option<String>,
+    pub symbols: Option<String>,
     pub isin: Option<String>,
     pub bse_code: Option<String>,
     pub source: Option<String>,
@@ -45,28 +48,33 @@ pub struct SymbolsQuery {
     pub limit: Option<usize>,
 }
 
-/// GET /health (No auth required) — includes SQLite storage footprint and symbol count
+/// GET /health (No auth required) — includes SQLite storage footprint, symbol count, and per-source freshness
 pub async fn health(State(state): State<AppState>) -> Response {
     let db = state.db.clone();
     match tokio::task::spawn_blocking(move || {
         let rows = db.count_rows()?;
         let symbols = db.count_symbols()?;
         let bytes = db.size_bytes();
-        Ok::<_, anyhow::Error>((rows, symbols, bytes))
+        let latest = db.latest_published_at()?;
+        let sources = db.load_source_statuses()?;
+        Ok::<_, anyhow::Error>((rows, symbols, bytes, latest, sources))
     })
     .await
     {
-        Ok(Ok((db_rows, symbols_count, db_size_bytes))) => {
+        Ok(Ok((db_rows, symbols_count, db_size_bytes, latest_published_at, sources))) => {
             let db_size_mb = ((db_size_bytes as f64) / (1024.0 * 1024.0) * 100.0).round() / 100.0;
+            let degraded = sources.iter().any(|s| s.consecutive_failures > 0);
             (
                 StatusCode::OK,
                 Json(HealthResponse {
-                    status: "ok",
+                    status: if degraded { "degraded" } else { "ok" },
                     version: env!("CARGO_PKG_VERSION"),
                     db_rows,
                     db_size_bytes,
                     db_size_mb,
                     symbols_count,
+                    latest_published_at,
+                    sources,
                 }),
             )
                 .into_response()
@@ -96,6 +104,9 @@ pub async fn get_news(
     Query(params): Query<NewsQuery>,
 ) -> Response {
     let limit = params.limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT);
+    if params.symbols.as_ref().is_some_and(|s| s.split(',').count() > 1000) {
+        return (StatusCode::BAD_REQUEST, "Too many symbols").into_response();
+    }
     let compact = params
         .format
         .as_deref()
@@ -106,6 +117,7 @@ pub async fn get_news(
     match tokio::task::spawn_blocking(move || {
         db.query_news(&NewsFilter {
             symbol: params.symbol.as_deref(),
+            symbols: params.symbols.as_deref(),
             isin: params.isin.as_deref(),
             bse_code: params.bse_code.as_deref(),
             source: params.source.as_deref(),

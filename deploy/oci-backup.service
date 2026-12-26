@@ -1,5 +1,5 @@
 [Unit]
-Description=Daily MotherDuck Backup Sync & Local SQLite Prune
+Description=OCI Object Storage SQLite Backup & Local Retention Prune
 After=network-online.target
 Wants=network-online.target
 
@@ -8,8 +8,8 @@ Type=oneshot
 User=newsscraper
 Group=newsscraper
 EnvironmentFile=/opt/news-scraper/.env
-ExecStart=/opt/news-scraper/deploy/motherduck-sync.sh
-MemoryMax=320M
+ExecStart=/opt/news-scraper/deploy/oci-backup.sh
+MemoryMax=160M
 NoNewPrivileges=true
 ProtectSystem=strict
 ProtectHome=true

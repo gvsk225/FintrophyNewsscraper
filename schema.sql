@@ -31,3 +31,18 @@ CREATE INDEX IF NOT EXISTS idx_news_symbol_pub ON news(symbol, published_at DESC
 CREATE INDEX IF NOT EXISTS idx_news_isin_pub ON news(isin, published_at DESC);
 CREATE INDEX IF NOT EXISTS idx_news_importance_pub ON news(importance, published_at DESC);
 CREATE INDEX IF NOT EXISTS idx_news_category_pub ON news(category, published_at DESC);
+
+CREATE TABLE IF NOT EXISTS scrape_progress (
+    feed TEXT PRIMARY KEY,
+    cursor TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS source_status (
+    source TEXT PRIMARY KEY,
+    last_attempt_at TEXT,
+    last_success_at TEXT,
+    last_error TEXT,
+    consecutive_failures INTEGER NOT NULL DEFAULT 0,
+    latest_published_at TEXT,
+    rows_last_cycle INTEGER NOT NULL DEFAULT 0
+);
