@@ -111,7 +111,18 @@ const RSS_FEEDS: &[FeedConfig] = &[
 
 const AMBIGUOUS_TICKERS: &[&str] = &[
     "FOR", "ARE", "ALL", "NEW", "NOW", "AND", "CAN", "ONE", "TOP", "NET", "SET", "BIG", "BUY",
-    "NSE", "INDIA", "OIL", "GOLD", "BANK", "MARKET", "STOCK", "NEWS", "SHARES",
+    "ADD", "NSE", "INDIA", "OIL", "GOLD", "BANK", "MARKET", "STOCK", "NEWS", "SHARES",
+    "AFFORDABLE", "DOLLAR", "RETAIL", "CELEBRITY", "GLOBAL", "CAPITAL", "POWER", "ENERGY",
+    "FUTURE", "HEALTH", "STEEL", "WATER", "SOLAR", "HOME", "FIRST", "PRIME", "SMART", "FOCUS",
+    "VALUE", "GROWTH", "PROFIT", "CREDIT", "EXPRESS", "METRO", "TREND", "STYLE", "MEDIA",
+    "DIGITAL", "TECH", "AUTO", "LIFE", "CARE", "BEST", "FINE", "STAR", "SILVER", "SUGAR",
+    "FOOD", "AGRO", "BUILD", "INFRA", "LAND", "CITY", "PORT", "SHIP", "ROAD", "RAIL", "TIME",
+    "TODAY", "WEEK", "YEAR", "NEXT", "OPEN", "LIVE", "FAST", "SAFE", "EASY", "HIGH", "LOW",
+    "MORE", "MOST", "REAL", "TRUE", "PURE", "FREE", "FULL", "FAIR", "GOOD", "WEST", "EAST",
+    "NORTH", "SOUTH", "UNION", "UNITED", "CENTRAL", "NATIONAL", "INDIAN", "ASIAN", "WORLD",
+    "ROYAL", "CROWN", "EMPIRE", "MASTER", "LEADER", "WONDER", "MAGIC", "DREAM", "HOPE", "PRIDE",
+    "TRUST", "FAITH", "PEACE", "LIGHT", "BRIGHT", "CLEAR", "FRESH", "CLEAN", "GREEN", "BLUE",
+    "BLACK", "WHITE", "ORANGE",
 ];
 
 fn html_tag_re() -> &'static Regex {
@@ -168,7 +179,14 @@ fn builtin_aliases() -> &'static HashMap<&'static str, &'static str> {
 
 fn find_symbol(text: &str, index: &SymbolIndex) -> Option<String> {
     let upper = text.to_uppercase();
-    let tokens: Vec<&str> = ticker_token_re()
+    // Exact ticker matches must already be uppercase in the original text so plain
+    // lowercase English words (e.g. "affordable", "dollar", "retail") never collide
+    // with NSE ticker symbols.
+    let raw_upper_tokens: Vec<&str> = ticker_token_re()
+        .find_iter(text)
+        .map(|m| m.as_str())
+        .collect();
+    let upper_tokens: Vec<&str> = ticker_token_re()
         .find_iter(&upper)
         .map(|m| m.as_str())
         .collect();
@@ -181,8 +199,8 @@ fn find_symbol(text: &str, index: &SymbolIndex) -> Option<String> {
     {
         return Some(sym.clone());
     }
-    // 1. Exact ticker match against collated FYERS NSE+BSE symbols
-    let mut exact: Vec<&str> = tokens
+    // 1. Exact ticker match against collated FYERS NSE+BSE symbols (must be uppercase in source text)
+    let mut exact: Vec<&str> = raw_upper_tokens
         .iter()
         .copied()
         .filter(|t| {
@@ -201,13 +219,17 @@ fn find_symbol(text: &str, index: &SymbolIndex) -> Option<String> {
         );
     }
 
-    // 2. Single-token brand/alias match
-    for token in &tokens {
+    // 2. Single-token brand/alias match (builtin aliases allow mixed case like "Infosys")
+    for token in &upper_tokens {
         if let Some(sym) = builtin_aliases().get(token) {
             return Some((*sym).to_string());
         }
-        if let Some(sym) = index.lookup_by_name(token) {
-            return Some(sym.clone());
+    }
+    for token in &raw_upper_tokens {
+        if !AMBIGUOUS_TICKERS.contains(token) {
+            if let Some(sym) = index.lookup_by_name(token) {
+                return Some(sym.clone());
+            }
         }
     }
 
